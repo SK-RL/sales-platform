@@ -30,6 +30,10 @@ long-form writeups (one `.md` per notable round). This file is the index.
 
 <!-- RELEASES_LOG_START -->
 
+## 2026-12-04 · fbdc968 · sha-fbdc968
+Merge: marking Applied in the UI updates the whole platform (F410)
+
+
 ## 2026-10-16 · 963ecbb · sha-963ecbb
 Merge: pin SQLAlchemy below 2.1 (unblocks deploy)
 
