@@ -1589,6 +1589,9 @@ async def update_application(
     # `"status" in body` checks are preserved — setting a field to
     # null on purpose is distinguishable from omitting it.
     patch = body.model_dump(exclude_unset=True)
+    sync_applied = False
+    sync_issues: list[str] = []
+    pipeline_entry_id: UUID | None = None
 
     if "status" in patch:
         new_status = patch["status"]
@@ -1598,11 +1601,18 @@ async def update_application(
                 status_code=400,
                 detail=f"Cannot transition from '{app.status}' to '{new_status}'. Allowed: {allowed}",
             )
+        prior_status = app.status
         app.status = new_status
         if new_status == "applied" and not app.applied_at:
             app.applied_at = datetime.now(timezone.utc)
         elif new_status == "submitted" and not app.submitted_at:
             app.submitted_at = datetime.now(timezone.utc)
+        # F410: moving to applied by hand must do what confirm-submitted does,
+        # otherwise the job stays in the "new" queue and the pipeline never
+        # hears about it. Only on the actual transition, so re-saving an
+        # already-applied row cannot re-run it.
+        if new_status == "applied" and prior_status != "applied":
+            sync_applied = True
 
     if "notes" in patch:
         app.notes = patch["notes"]
@@ -1610,10 +1620,35 @@ async def update_application(
     if "prepared_answers" in patch and app.status == "prepared":
         app.prepared_answers = patch["prepared_answers"]
 
-    db.add(app)
-    await db.commit()
+    if sync_applied:
+        pipeline_entry_id = await _sync_applied_to_platform(
+            db, app, user, comment="Marked applied in the platform", issues=sync_issues,
+        )
 
-    return {"id": str(app.id), "status": app.status, "notes": app.notes, "prepared_answers": app.prepared_answers}
+    db.add(app)
+    try:
+        await db.commit()
+    except IntegrityError:
+        # A concurrent scan can insert a twin listing between the guard in the
+        # helper and this commit. Say so instead of a bare 500.
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Could not mark this applied: it conflicts with an existing "
+                   "row for the same job. Refresh and check its current state.",
+        )
+
+    if sync_applied:
+        issue = await _dispatch_review_feedback(db, app, user)
+        if issue:
+            sync_issues.append(issue)
+
+    return {
+        "id": str(app.id), "status": app.status, "notes": app.notes,
+        "prepared_answers": app.prepared_answers,
+        "pipeline_entry_id": str(pipeline_entry_id) if pipeline_entry_id else None,
+        "platform_sync_issues": sync_issues,
+    }
 
 
 @router.delete("/{app_id}")
@@ -1835,91 +1870,12 @@ async def confirm_submitted(
         if body.routine_run_id:
             app.routine_run_id = body.routine_run_id
 
-        # 5b. Accepted Review (matches /reviews/apply pattern).
-        #
-        # F344: this used to blind-INSERT, with a comment claiming
-        # "reviews is an event log, not per-(job,user) state". That
-        # stopped being true when F281 added
-        # `UNIQUE INDEX uq_reviews_job_reviewer ON reviews (job_id,
-        # reviewer_id)`. Any job the user had already reviewed — every
-        # job they'd previously rejected, in particular — raised
-        # IntegrityError here and the whole handler 500'd.
-        #
-        # That is the most damaging ordering possible: the ATS form has
-        # ALREADY been submitted by the time we get here, so the
-        # application really was sent and the platform recorded none of
-        # it. Re-applying to a role you'd previously passed on is
-        # completely routine, so this fired constantly.
-        #
-        # Upsert instead: applying is a stronger, later signal than any
-        # earlier decision, so it wins.
-        review = (await db.execute(
-            select(Review).where(
-                Review.job_id == app.job_id,
-                Review.reviewer_id == user.id,
-            )
-        )).scalar_one_or_none()
-        if review is None:
-            review = Review(
-                id=uuid.uuid4(),
-                job_id=app.job_id,
-                reviewer_id=user.id,
-                decision="accepted",
-                comment="Applied via Claude routine",
-                tags=[],
-            )
-            db.add(review)
-        else:
-            prior = review.decision
-            review.decision = "accepted"
-            review.comment = (
-                "Applied via Claude routine"
-                + (f" (superseded earlier decision: {prior})" if prior != "accepted" else "")
-            )
-
-        # 5c. Flip Job.status (same side-effect as /reviews/apply).
-        # Guarded: may be None in unusual test scenarios.
-        job = (await db.execute(
-            select(Job).where(Job.id == app.job_id)
-        )).scalar_one_or_none()
-        if job:
-            # F344: "accepted" is one of the ACTIVE statuses covered by
-            # F316's `uq_jobs_active_company_title`, so this flip can
-            # collide with a twin row for the same (company, title).
-            # A duplicate listing must not sink a submission that has
-            # already left the browser — skip the flip and report it.
-            from app.api.v1.jobs import _active_duplicates
-            if (await _active_duplicates([job], "accepted", db)):
-                detected.append(
-                    "job_status_not_advanced: another active listing "
-                    "exists for the same company and title"
-                )
-            else:
-                job.status = "accepted"
-            # 5d. Pipeline — create or advance.
-            if job.company_id:
-                client = (await db.execute(
-                    select(PotentialClient).where(PotentialClient.company_id == job.company_id)
-                )).scalar_one_or_none()
-                if not client:
-                    company = (await db.execute(
-                        select(Company).where(Company.id == job.company_id)
-                    )).scalar_one_or_none()
-                    if company:
-                        company.is_target = True
-                        client = PotentialClient(
-                            company_id=job.company_id,
-                            stage="new_lead",
-                            resume_id=app.resume_id,
-                            applied_by=user.id,
-                        )
-                        db.add(client)
-                        await db.flush()
-                else:
-                    client.resume_id = app.resume_id
-                    client.applied_by = user.id
-                if client:
-                    pipeline_entry_id = client.id
+        # 5b-5d. Review upsert, Job -> accepted, pipeline card. Shared with the
+        # PATCH "Applied" path so BOTH ways of recording an application do the
+        # same platform sync (F410).
+        pipeline_entry_id = await _sync_applied_to_platform(
+            db, app, user, comment="Applied via Claude routine", issues=detected,
+        )
 
         # 5e. Answer-book usage tracking.
         for a in body.answers:
@@ -2001,22 +1957,11 @@ async def confirm_submitted(
     # Dispatched AFTER commit so a failing Celery broker doesn't roll
     # back the submission. Mirrors the pattern in reviews.submit_review.
     if not body.dry_run:
-        try:
-            # Find the review we just created so the feedback task can
-            # read it. Look up by (job_id, reviewer_id, created_at desc).
-            fresh_review = (await db.execute(
-                select(Review).where(
-                    Review.job_id == app.job_id,
-                    Review.reviewer_id == user.id,
-                ).order_by(Review.created_at.desc()).limit(1)
-            )).scalar_one_or_none()
-            if fresh_review:
-                from app.workers.tasks.feedback_task import process_review_feedback_task
-                process_review_feedback_task.delay(str(fresh_review.id))
-        except Exception as e:
-            # Feedback-dispatch failure is non-fatal — submission is
-            # already written. Surface in detected_issues for the UI.
-            detected.append(f"feedback_dispatch_failed: {type(e).__name__}")
+        issue = await _dispatch_review_feedback(db, app, user)
+        if issue:
+            # Non-fatal: the submission is already written. Surface in
+            # detected_issues for the UI.
+            detected.append(issue)
 
     # Audit log — fail-open (the helper swallows its own exceptions).
     await log_action(
@@ -2042,6 +1987,132 @@ async def confirm_submitted(
         dry_run=body.dry_run,
         detected_issues=submission.detected_issues,
     )
+
+
+async def _sync_applied_to_platform(
+    db: AsyncSession, app: Application, user: User, *, comment: str, issues: list[str],
+) -> UUID | None:
+    """Everything the rest of the platform needs to know that this job was applied to.
+
+    F410. Two routes record an application as applied: the browser skill's
+    ``POST /{id}/confirm-submitted`` and the Applications page's "Applied"
+    button (``PATCH /{id}``). Only the first used to do the platform-wide
+    work, so marking a row Applied in the UI left the job in the "new"
+    queue (it kept coming back as a target), created no pipeline card, and
+    wrote no review. Both now call this.
+
+    Upserts the Review, moves the Job to accepted unless a twin listing
+    blocks it (reported in ``issues``, never fatal), and creates or advances
+    the company's pipeline card. Does not commit. Returns the card id.
+    """
+    pipeline_entry_id: UUID | None = None
+    # 5b. Accepted Review (matches /reviews/apply pattern).
+    #
+    # F344: this used to blind-INSERT, with a comment claiming
+    # "reviews is an event log, not per-(job,user) state". That
+    # stopped being true when F281 added
+    # `UNIQUE INDEX uq_reviews_job_reviewer ON reviews (job_id,
+    # reviewer_id)`. Any job the user had already reviewed — every
+    # job they'd previously rejected, in particular — raised
+    # IntegrityError here and the whole handler 500'd.
+    #
+    # That is the most damaging ordering possible: the ATS form has
+    # ALREADY been submitted by the time we get here, so the
+    # application really was sent and the platform recorded none of
+    # it. Re-applying to a role you'd previously passed on is
+    # completely routine, so this fired constantly.
+    #
+    # Upsert instead: applying is a stronger, later signal than any
+    # earlier decision, so it wins.
+    review = (await db.execute(
+        select(Review).where(
+            Review.job_id == app.job_id,
+            Review.reviewer_id == user.id,
+        )
+    )).scalar_one_or_none()
+    if review is None:
+        review = Review(
+            id=uuid.uuid4(),
+            job_id=app.job_id,
+            reviewer_id=user.id,
+            decision="accepted",
+            comment=comment,
+            tags=[],
+        )
+        db.add(review)
+    else:
+        prior = review.decision
+        review.decision = "accepted"
+        review.comment = (
+            comment
+            + (f" (superseded earlier decision: {prior})" if prior != "accepted" else "")
+        )
+
+    # 5c. Flip Job.status (same side-effect as /reviews/apply).
+    # Guarded: may be None in unusual test scenarios.
+    job = (await db.execute(
+        select(Job).where(Job.id == app.job_id)
+    )).scalar_one_or_none()
+    if job:
+        # F344: "accepted" is one of the ACTIVE statuses covered by
+        # F316's `uq_jobs_active_company_title`, so this flip can
+        # collide with a twin row for the same (company, title).
+        # A duplicate listing must not sink a submission that has
+        # already left the browser — skip the flip and report it.
+        from app.api.v1.jobs import _active_duplicates
+        if (await _active_duplicates([job], "accepted", db)):
+            issues.append(
+                "job_status_not_advanced: another active listing "
+                "exists for the same company and title"
+            )
+        else:
+            job.status = "accepted"
+        # 5d. Pipeline — create or advance.
+        if job.company_id:
+            client = (await db.execute(
+                select(PotentialClient).where(PotentialClient.company_id == job.company_id)
+            )).scalar_one_or_none()
+            if not client:
+                company = (await db.execute(
+                    select(Company).where(Company.id == job.company_id)
+                )).scalar_one_or_none()
+                if company:
+                    company.is_target = True
+                    client = PotentialClient(
+                        company_id=job.company_id,
+                        stage="new_lead",
+                        resume_id=app.resume_id,
+                        applied_by=user.id,
+                    )
+                    db.add(client)
+                    await db.flush()
+            else:
+                client.resume_id = app.resume_id
+                client.applied_by = user.id
+            if client:
+                pipeline_entry_id = client.id
+    return pipeline_entry_id
+
+
+async def _dispatch_review_feedback(db: AsyncSession, app: Application, user: User) -> str | None:
+    """Queue the scoring-feedback task for the review just written.
+
+    Post-commit and non-fatal: a broker outage must not undo an application
+    that is already recorded. Returns an issue string on failure, else None.
+    """
+    try:
+        fresh_review = (await db.execute(
+            select(Review).where(
+                Review.job_id == app.job_id,
+                Review.reviewer_id == user.id,
+            ).order_by(Review.created_at.desc()).limit(1)
+        )).scalar_one_or_none()
+        if fresh_review:
+            from app.workers.tasks.feedback_task import process_review_feedback_task
+            process_review_feedback_task.delay(str(fresh_review.id))
+    except Exception as e:
+        return f"feedback_dispatch_failed: {type(e).__name__}"
+    return None
 
 
 # Payload sanitization — runs on every submission write. PII-shaped
