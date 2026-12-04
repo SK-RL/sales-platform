@@ -29,9 +29,16 @@ normal applicant looks like. Load once per session:
 2. Open `https://salesplatform.reventlabs.com/jobs`. If it shows the
    login page, ask the user to sign in in that tab. **Never type
    credentials.**
-3. Active resume selected — the record call needs one. If a later call
+3. **Which account is signed in.** `GET /api/v1/auth/me` and say it out
+   loud. Applications and the Applied marker are **per account**, and this
+   operator has used two (`sarthakguptadevops@gmail.com`, `sarthak.gupta@reventlabs.com`).
+   Jobs applied to under the other account do NOT show as applied here, so
+   the dedupe in "Targets" cannot see them. Tell the user which account this
+   run records under, and do not assume a job is untouched because this
+   account has no row for it.
+4. Active resume selected — the record call needs one. If a later call
    returns 400 "No active resume", send the user to /resume-score.
-4. `GET /api/v1/answer-book/required-coverage`. If `complete` is false,
+5. `GET /api/v1/answer-book/required-coverage`. If `complete` is false,
    show the `missing` questions, ask the user to fill them, and **stop**.
    See `answers.md` for why this gate exists and how to write them back.
 
@@ -124,6 +131,25 @@ clicking submit knows exactly what they are attesting to.
 
 Accept `submit`, `submit 1,3`, `submit all`, `skip N`,
 `edit <field>: <text>`. After an edit, re-record and re-review.
+
+## Hand-off mode (the user presses Apply)
+The default when the user says "fill it and I'll hit apply". Everything
+above runs except the click:
+
+1. Leave each filled form **open in its own tab** and untouched. Never
+   navigate a filled tab away, and keep a separate tab for the platform
+   (a relative `fetch('/api/...')` from an ATS tab goes to the ATS).
+2. Record in the platform as `prepared` (above). That is the safety net.
+3. Print the review sheet, then stop. Do not submit.
+4. When the user says they submitted, **verify before believing them**:
+   read each tab and require the same three signals as Submit. A tab still
+   showing the form is not submitted, whatever was said.
+5. For each verified one, call `confirm-submitted`. That is what moves the
+   job out of the new queue, creates the pipeline card and queues scoring.
+   If the user marked it Applied in the Applications page instead, that now
+   does the same sync (F410), so either route is fine. Do not set status by
+   hand with a bare PATCH on a platform that predates F410.
+6. Anything that was not submitted stays `prepared`. Say so.
 
 ## Submit
 Click submit, wait, and confirm success by **three** signals together: an
