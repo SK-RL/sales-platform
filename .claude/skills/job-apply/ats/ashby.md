@@ -97,3 +97,25 @@ Never batch a click on a conditional field with the next click: the
 layout shifts underneath and the following coordinate lands somewhere
 else. One click, one screenshot. On this form a batched pair set the
 answer to **No** — the opposite of the truth — before it was caught.
+
+## Hand-off fills, 2026-12-04 (Supabase x2)
+
+**Do not use Tab to commit a value, and do not click by coordinates after
+one.** Pressing Tab scrolled the page, so every later coordinate click landed
+on the wrong field: GitHub held the name, LinkedIn held the email, the essay
+boxes held "India". Nothing was submitted, but the form had to be reloaded.
+What works: `find` for element refs, then click-by-ref and `type`. A ref click
+scrolls the element into view, so layout shifts cannot misdirect it. Verify
+with a script that lists every input's value, then look at the page: a
+multiple-choice list reports only "a radio is checked", not which.
+
+**The form varies by role at the same company.** Two Supabase roles shared a
+header but one added "Why are you interested in joining the Supabase team?"
+and a multiple-choice "Where did you hear about this vacancy?". Read the whole
+form text for each posting; never reuse a field map.
+
+**Free text comes from the profile, not from the previous application.** The
+September Supabase essay invented a Taiwan team and a database failover over
+Slack. Neither is in `profile.yaml`. If the profile has no grounded anecdote
+for a question (async/remote challenges), leave that half thin and say so
+in the review sheet rather than making one up.
