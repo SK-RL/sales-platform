@@ -30,6 +30,10 @@ long-form writeups (one `.md` per notable round). This file is the index.
 
 <!-- RELEASES_LOG_START -->
 
+## 2026-12-24 · 7ea5b77 · sha-7ea5b77
+Merge pull request #1 from SK-RL/fix/source-reliability
+
+
 ## 2026-12-04 · fbdc968 · sha-fbdc968
 Merge: marking Applied in the UI updates the whole platform (F410)
 
