@@ -60,6 +60,18 @@ class SmartRecruitersFetcher(BaseFetcher):
 
         return all_jobs
 
+    def fetch_one(self, slug: str, external_id: str) -> dict | None:
+        """The posting's own record, which has the description the list lacks."""
+        job_id = external_id.removeprefix("sr-")
+        try:
+            resp = self._get_client().get(f"{API_URL.format(slug=slug)}/{job_id}")
+            if resp.status_code != 200:
+                return None
+            raw = resp.json()
+        except (httpx.RequestError, ValueError):
+            return None
+        return self._normalize(raw, slug) if raw.get("name") and raw.get("active", True) else None
+
     def _normalize(self, raw: dict[str, Any], slug: str) -> dict:
         job_id = raw.get("id", "") or raw.get("uuid", "")
         title = raw.get("name", "")

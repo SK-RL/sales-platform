@@ -30,6 +30,7 @@ from app.fetchers.adzuna import AdzunaFetcher
 from app.fetchers.workingnomads import WorkingNomadsFetcher
 from app.fetchers.jobsora import JobsoraFetcher
 from app.fetchers.remotedxb import RemoteDXBFetcher
+from app.fetchers.workable_search import WorkableSearchFetcher
 from app.fetchers.google_sheet import GoogleSheetFetcher
 
 FETCHER_MAP = {
@@ -38,6 +39,8 @@ FETCHER_MAP = {
     "ashby": AshbyFetcher,
     "workable": WorkableFetcher,
     "bamboohr": BambooHRFetcher,
+    # F410 — search across every employer on Workable; slug `__all__`.
+    "workable_search": WorkableSearchFetcher,
     "himalayas": HimalayasFetcher,
     "wellfound": WellfoundFetcher,
     "jobvite": JobviteFetcher,

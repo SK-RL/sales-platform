@@ -72,8 +72,7 @@ class ZohoRecruitFetcher(BaseFetcher):
         title = (raw.get("Posting_Title") or raw.get("Job_Opening_Name") or "").strip()
         if not job_id.isdigit() or not title:
             return None
-        city, country = (raw.get("City") or "").strip(), (raw.get("Country") or "").strip()
-        location_raw = ", ".join(p for p in (city, country) if p)
+        location_raw = ", ".join(p for p in ((raw.get(k) or "").strip() for k in ("City", "State", "Country")) if p)
         remote = bool(raw.get("Remote_Job"))
         if remote:
             location_raw = "Remote" + (f" ({location_raw})" if location_raw else "")
@@ -87,5 +86,7 @@ class ZohoRecruitFetcher(BaseFetcher):
             "remote_scope": "remote" if remote else (self._detect_remote_scope(location_raw, title) or ""),
             "department": (raw.get("Department") or {}).get("name", "") if isinstance(raw.get("Department"), dict) else (raw.get("Department") or ""),
             "employment_type": raw.get("Job_Type") or "",
-            "raw_json": {"id": job_id, "company_name": ""},
+            # F410: both are in the page; they used to be dropped.
+            "posted_at": raw.get("Date_Opened") or "",
+            "raw_json": {"id": job_id, "company_name": "", "description": raw.get("Job_Description") or ""},
         }

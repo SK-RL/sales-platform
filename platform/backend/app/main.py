@@ -255,3 +255,32 @@ async def health():
         "vm_metrics_available": vm_available,
         "vm_metrics_age_seconds": vm_age_s,
     }
+
+
+@app.get("/api/health/pipeline")
+async def health_pipeline():
+    """Public ingestion-freshness probe for an EXTERNAL monitor (F409).
+
+    200 = fresh data is arriving (or nothing to judge yet); 503 = stalled, or
+    no good database backup for two days.
+
+    Deliberately NOT folded into ``/api/health``. That endpoint is the deploy
+    pipeline's post-deploy assertion target, and its own history shows what a
+    broken health check costs: a bad Round 63 commit 500'd it and failed
+    deploys and every load-balancer probe. If this signal lived there, a
+    stalled pipeline would block the very deploy that fixes it. This one can
+    go red without touching deploys.
+
+    Auth-free and aggregate-only (counts and timestamps, no names or
+    identifiers). Cached for 30s so it cannot be used to hammer the database.
+    """
+    from fastapi.responses import JSONResponse
+    from app.services import pipeline_health
+
+    try:
+        result = await pipeline_health.compute_public()
+    except Exception as exc:  # the DB being unreachable is also an alarm
+        logger.warning("pipeline health check failed: %s", exc)
+        return JSONResponse({"status": "error", "detail": "health check failed"}, status_code=503)
+    alarm = result["status"] == "stalled" or result["backup_stale"]
+    return JSONResponse(result, status_code=503 if alarm else 200)

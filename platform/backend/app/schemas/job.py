@@ -87,6 +87,8 @@ PlatformFilter = Literal[
     # cohort. Same shape as WWR/RemoteOK: single board with
     # slug='__all__'. See app/fetchers/workingnomads.py.
     "workingnomads",
+    # F410 — Workable's cross-employer job search. See app/fetchers/workable_search.py.
+    "workable_search",
     # Adzuna — country-scoped aggregator, slug = ISO-3166 alpha-2
     # (``ae`` for UAE). Filterable so admins can segment Adzuna-
     # sourced jobs. See app/fetchers/adzuna.py. (Bugfix: this was

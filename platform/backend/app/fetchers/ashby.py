@@ -9,7 +9,9 @@ from app.fetchers.base import BaseFetcher
 
 logger = logging.getLogger(__name__)
 
-API_URL = "https://api.ashbyhq.com/posting-api/job-board/{slug}"
+API_URL = "https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true"
+
+_EMPLOYMENT = {"FullTime": "Full-time", "PartTime": "Part-time", "Intern": "Internship"}
 
 
 class AshbyFetcher(BaseFetcher):
@@ -49,14 +51,33 @@ class AshbyFetcher(BaseFetcher):
         if not job_url and job_id:
             job_url = f"https://jobs.ashbyhq.com/{slug}/{job_id}"
 
+        # F410: the board API carries all of this; we used to drop it, so
+        # every Ashby job had no date (and scored as if of unknown age) and
+        # a remote role with an office location read as on-site.
+        others = [
+            (o.get("location") or "").strip()
+            for o in raw.get("secondaryLocations") or [] if isinstance(o, dict)
+        ]
+        locations = [loc for loc in dict.fromkeys([location_name, *others]) if loc]
+        remote_scope = self._detect_remote_scope(*locations)
+        workplace = (raw.get("workplaceType") or "").lower()
+        if not remote_scope:
+            if workplace == "remote" or (raw.get("isRemote") is True and workplace != "hybrid"):
+                remote_scope = "remote"
+            elif workplace == "hybrid":
+                remote_scope = "hybrid"
+
         return {
             "external_id": str(job_id),
             "company_slug": slug,
             "title": raw.get("title", ""),
             "url": job_url,
             "platform": self.PLATFORM,
-            "location_raw": location_name,
-            "remote_scope": self._detect_remote_scope(location_name),
+            "location_raw": "; ".join(locations),
+            "remote_scope": remote_scope,
             "department": department,
+            "employment_type": _EMPLOYMENT.get(raw.get("employmentType") or "", raw.get("employmentType") or ""),
+            "salary_range": ((raw.get("compensation") or {}).get("scrapeableCompensationSalarySummary") or ""),
+            "posted_at": raw.get("publishedAt") or raw.get("publishedDate") or "",
             "raw_json": raw,
         }

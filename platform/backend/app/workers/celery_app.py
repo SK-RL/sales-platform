@@ -116,6 +116,7 @@ celery_app.conf.update(
         # hourly and 8-hourly jobs. Interactive tasks (submit, drafts,
         # single-board scans, one-off aggregator resolves) stay on default.
         "app.workers.tasks.scan_task.scan_all_platforms": {"queue": "heavy"},
+        "app.workers.tasks.scan_task.recheck_inactive_boards": {"queue": "heavy"},
         "app.workers.tasks.aggregator_task.resolve_aggregator_links": {"queue": "heavy"},
         "app.workers.tasks.career_page_task.check_career_pages": {"queue": "heavy"},
         "app.workers.tasks.discovery_task.discover_and_add_boards": {"queue": "heavy"},
@@ -250,6 +251,13 @@ if SCAN_MODE == "aggressive":
             "task": "app.workers.tasks.discovery_task.fingerprint_existing_companies",
             "schedule": crontab(minute=30, hour=0),
             "kwargs": {"limit": 200, "only_unfingerprinted": True},
+        },
+        # F410: weekly second look at boards that were switched off for being
+        # empty. Nothing used to switch one back on.
+        "recheck_inactive_boards": {
+            "task": "app.workers.tasks.scan_task.recheck_inactive_boards",
+            "schedule": crontab(minute=0, hour=5, day_of_week="sunday"),
+            "options": {"expires": 14400},
         },
         "expire_stale_jobs": {
             "task": "app.workers.tasks.maintenance_task.expire_stale_jobs",
@@ -410,6 +418,13 @@ else:
             "task": "app.workers.tasks.discovery_task.fingerprint_existing_companies",
             "schedule": crontab(minute=0, hour=1, day_of_week="sunday"),
             "kwargs": {"limit": 500, "only_unfingerprinted": True},
+        },
+        # F410: weekly second look at boards that were switched off for being
+        # empty. Nothing used to switch one back on.
+        "recheck_inactive_boards": {
+            "task": "app.workers.tasks.scan_task.recheck_inactive_boards",
+            "schedule": crontab(minute=0, hour=5, day_of_week="sunday"),
+            "options": {"expires": 14400},
         },
         "expire_stale_jobs": {
             "task": "app.workers.tasks.maintenance_task.expire_stale_jobs",

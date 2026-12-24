@@ -55,7 +55,15 @@ class TeamtailorFetcher(BaseFetcher):
             return None
         desc = re.sub(r"<[^>]+>", " ", unescape(_tag(block, "description")))
         desc = " ".join(desc.split())
-        loc = _tag(block, "tt:location") or ", ".join(p for p in (_tag(block, "tt:city"), _tag(block, "tt:country")) if p)
+        # F410: <tt:location> wraps name/address/zip/city/country tags, and the
+        # markup itself used to be saved as the location.
+        places = [
+            ", ".join(p for p in (_tag(one, "tt:city") or _tag(one, "tt:name"), _tag(one, "tt:country")) if p)
+            for one in re.findall(r"<tt:location>(.*?)</tt:location>", block, re.S)
+        ] or [", ".join(p for p in (_tag(block, "tt:city"), _tag(block, "tt:country")) if p)]
+        loc = "; ".join(dict.fromkeys(p for p in places if p))
+        if not loc and "<" not in _tag(block, "tt:location"):
+            loc = _tag(block, "tt:location")
         if not loc:
             lm = re.search(r"Location:\s*([^|.]{2,60})", desc)
             loc = lm.group(1).strip() if lm else ""
@@ -73,5 +81,6 @@ class TeamtailorFetcher(BaseFetcher):
             "remote_scope": "remote" if remote else "",
             "department": _tag(block, "tt:department") or _tag(block, "department"),
             "posted_at": _tag(block, "pubDate") or None,
-            "raw_json": {"id": m.group(1), "title": title, "link": link, "summary": desc[:400]},
+            "raw_json": {"id": m.group(1), "title": title, "link": link, "summary": desc[:400],
+                         "description": unescape(_tag(block, "description"))},
         }

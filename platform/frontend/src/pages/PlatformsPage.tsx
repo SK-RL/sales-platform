@@ -61,6 +61,7 @@ const PLATFORM_COLORS: Record<string, string> = {
   zoho: "bg-red-100 text-red-800",
   smartrecruiters: "bg-yellow-100 text-yellow-800",
   jobvite: "bg-cyan-100 text-cyan-800",
+  workable_search: "bg-emerald-100 text-emerald-800",
   himalayas: "bg-emerald-100 text-emerald-800",
   indeed: "bg-indigo-100 text-indigo-800",
   remoteok: "bg-red-100 text-red-800",

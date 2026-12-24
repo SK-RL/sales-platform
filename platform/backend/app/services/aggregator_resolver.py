@@ -36,7 +36,7 @@ from urllib.parse import urljoin, urlparse
 logger = logging.getLogger(__name__)
 
 # Sources whose rows are reposts of a form that lives elsewhere.
-AGGREGATOR_PLATFORMS: frozenset[str] = frozenset({"himalayas", "remoteok", "remotive", "weworkremotely"})
+AGGREGATOR_PLATFORMS: frozenset[str] = frozenset({"himalayas", "remoteok", "remotive", "weworkremotely", "workable_search"})
 
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "

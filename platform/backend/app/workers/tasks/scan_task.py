@@ -6,6 +6,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import create_engine, select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,6 +23,7 @@ from app.models.scan import ScanLog
 from app.utils.company_name import looks_like_junk_company_name, looks_synthetic_company_name
 from app.utils.job_description import extract_description
 from app.utils.scan_lock import release_scan_lock
+from app.utils.sources import DIRECT_ATS, clip, is_direct, parse_posted_at
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +79,12 @@ def _approved_roles_set_from_config(cluster_config: dict | None) -> set[str]:
 # is live and just empty. Fetcher errors (Cloudflare 403, network)
 # never count toward or reset this streak — see `_update_board_health`.
 #
-# Threshold tuned for the daily scan cadence: 5 days of genuine empty
-# responses is enough signal that the company has left the ATS, without
-# deactivating boards that happen to be temporarily empty between
-# posting cycles. Keep this constant (not a setting) — ops changes the
-# behavior via manual `is_active` toggles, not by re-tuning the knob.
-_STALE_BOARD_ZERO_SCAN_THRESHOLD = 5
+# Five days at three scans a day (F410). This was 5 scans, chosen when scans
+# ran daily; at three a day it meant under two days, and with failed fetches
+# counted as empty it switched off 18 boards that still had live postings.
+_STALE_BOARD_ZERO_SCAN_THRESHOLD = 15
+
+_ACTIVE = ("new", "under_review", "accepted")
 
 
 def _upsert_job_description(session: Session, job_id: uuid.UUID, html_content: str, text_content: str) -> None:
@@ -247,8 +249,13 @@ def _upsert_job(
     cluster_config: dict | None = None,
     approved_roles_set: set[str] | None = None,
     signals_cache: dict | None = None,
+    feed_ids: set[str] | None = None,
 ) -> str:
     """Upsert a single job record. Returns 'new', 'updated', or 'skipped'.
+
+    ``feed_ids`` is every external_id in the fetch this job came from. It
+    tells a second opening with the same title (both ids listed) from a
+    re-post (the old id is gone).
 
     F307 (data-reliability fix): pre-fix the scan-time scoring path
     called ``compute_relevance_score`` WITHOUT ``approved_roles_set``,
@@ -268,7 +275,7 @@ def _upsert_job(
     if not external_id:
         return "skipped"
 
-    title = raw_job.get("title", "").strip()
+    title = clip((raw_job.get("title") or "").strip(), 500)
 
     # --- Validation: reject garbage data ---
     # Skip empty or too-short titles
@@ -318,18 +325,81 @@ def _upsert_job(
         )
         company.name = raw_company_name
 
-    location_raw = raw_job.get("location_raw", "") or ""
-    remote_scope = raw_job.get("remote_scope", "") or ""
+    location_raw = clip(raw_job.get("location_raw"), 500)
+    remote_scope = clip(raw_job.get("remote_scope"), 500)
+    department = clip(raw_job.get("department"), 300)
+    employment_type = clip(raw_job.get("employment_type"), 100)
+    salary_range = clip(raw_job.get("salary_range"), 200)
+    posted_at = parse_posted_at(raw_job.get("posted_at"))
 
     # Role matching
     role_match = match_role_with_config(title, cluster_config)
-    matched_role = role_match["matched_role"]
+    matched_role = clip(role_match["matched_role"], 200)
     role_cluster = role_match["role_cluster"]
     title_normalized = role_match["title_normalized"]
+
+    def _active_same_title(company_id, not_id=None):
+        """The row the partial UNIQUE index allows only one of."""
+        q = select(Job).where(
+            Job.company_id == company_id,
+            func.lower(func.trim(Job.title)) == title.lower(),
+            Job.status.in_(_ACTIVE),
+        )
+        if not_id is not None:
+            q = q.where(Job.id != not_id)
+        return session.execute(q.limit(1)).scalar_one_or_none()
 
     existing = session.execute(
         select(Job).where(Job.external_id == external_id)
     ).scalar_one_or_none()
+
+    # F410: an id format changed (Himalayas now carries the employer). Adopt
+    # the old row only if it belongs to this same employer: under the old
+    # format, different employers' jobs shared an id.
+    legacy_id = raw_job.get("legacy_external_id")
+    if not existing and legacy_id:
+        existing = session.execute(
+            select(Job).where(Job.external_id == legacy_id, Job.company_id == company.id)
+        ).scalar_one_or_none()
+        if existing:
+            existing.external_id = external_id
+
+    def _take_id(row):
+        """Give ``row`` this posting's identity. If the row that had it is
+        only parked behind ``row``, the two swap (the id is UNIQUE)."""
+        old = (row.platform, row.external_id)
+        if parked is not None:
+            parked.external_id = f"swap-{parked.id}"
+            session.flush()
+        row.platform, row.external_id = board.platform, external_id
+        if parked is not None:
+            session.flush()
+            parked.platform, parked.external_id = old
+
+    parked = None
+    own_posting = existing is not None
+    if own_posting:
+        # Where this row is about to sit in the unique index. A sheet row may
+        # also be moving to its real employer (F353, below).
+        home = company.id if board.platform == "google_sheet" else existing.company_id
+        moved = home != existing.company_id or (existing.title or "").strip().lower() != title.lower()
+        reviving = existing.status == "expired"
+        if reviving and board.platform == "google_sheet" and existing.first_seen_at < datetime.now(timezone.utc) - timedelta(days=45):
+            # Nobody deletes rows from a sheet, so being listed there says
+            # nothing about an old job still being open.
+            return "skipped"
+        if reviving or (moved and existing.status in _ACTIVE):
+            other = _active_same_title(home, existing.id)
+            if other is not None:
+                # That slot is taken. Refresh the row that holds it; forcing
+                # this one in failed the job on every scan.
+                parked, existing, own_posting = existing, other, False
+            elif reviving:
+                # F410: listed again, so it is open again. Expired rows were
+                # refreshed on every scan but never brought back: ~4,150
+                # live postings were hidden this way.
+                existing.status = "new"
+                existing.expired_at = None
 
     # Regression finding 88: aggregator boards (e.g. Jobgether on Lever)
     # re-post the same logical role with a new Lever job-id every few
@@ -356,13 +426,7 @@ def _upsert_job(
     #       ``m9n0o1p2q3r4`` — same predicate, so what the handler
     #       finds matches what the DB constraint enforces.
     if not existing and title:
-        existing = session.execute(
-            select(Job).where(
-                Job.company_id == company.id,
-                func.lower(func.trim(Job.title)) == title.strip().lower(),
-                Job.status.in_(("new", "under_review", "accepted")),
-            ).limit(1)
-        ).scalar_one_or_none()
+        existing = _active_same_title(company.id)
 
     # Cross-platform soft-match dedup (Tier-1 quality PR, 2026-04-17).
     # F88 above catches EXACT title matches (e.g. "Senior SRE" reposted
@@ -384,6 +448,11 @@ def _upsert_job(
     #   * Only applies if neither `external_id` nor exact-title match
     #     found anything above — keeps this as the "last resort" match
     #     ahead of a fresh insert.
+    #   * F410: only against ANOTHER platform's row, and at most one posting
+    #     per platform. `title_normalized` is just "level + role", so two
+    #     openings on one board ("Senior SRE, Storage" and "Senior SRE,
+    #     Network") share it. They were merged, and with the expired rows
+    #     above that hid ~10% of the relevant jobs live on our boards.
     # Track if this lookup was a cross-platform collapse, so the update
     # branch below can record the sighting in _also_seen_on AFTER it
     # reassigns `existing.raw_json = raw_job.get("raw_json", {})`. If
@@ -396,28 +465,73 @@ def _upsert_job(
             select(Job).where(
                 Job.company_id == company.id,
                 Job.title_normalized == title_normalized,
+                Job.platform != board.platform,
                 # Only collapse against still-active-ish rows. A closed
                 # role being re-posted is a new listing.
-                Job.status.in_(("new", "under_review", "accepted")),
+                Job.status.in_(_ACTIVE),
                 Job.first_seen_at >= cutoff,
             )
             .order_by(Job.first_seen_at.desc())
             .limit(1)
         ).scalar_one_or_none()
-        if existing and existing.platform != board.platform:
-            # Cross-platform hit. Capture the sighting key + preserve
-            # any prior _also_seen_on entries from the existing row so
-            # the update branch's raw_json reassignment doesn't drop
-            # them. Actual write happens post-reassignment.
-            cross_platform_sighting = f"{board.platform}:{external_id}"
-            carried_forward_also_seen = list(
-                (existing.raw_json or {}).get("_also_seen_on", [])
-            )
-            logger.info(
-                "Cross-platform dedup: role %r already exists on %s (job_id=%s) — "
-                "collapsing new listing from %s into existing row",
-                title_normalized, existing.platform, existing.id, board.platform,
-            )
+        if existing and any(
+            str(seen).startswith(f"{board.platform}:") and seen != f"{board.platform}:{external_id}"
+            for seen in (existing.raw_json or {}).get("_also_seen_on", [])
+        ):
+            existing = None  # it already stands for another posting on this platform
+
+    if not existing and not is_direct(board.platform):
+        # F410: a copy of a job the employer has closed. Its own board is
+        # still being read and no longer lists it, so don't bring it back.
+        closed = session.execute(
+            select(Job.id).where(
+                Job.company_id == company.id,
+                func.lower(func.trim(Job.title)) == title.lower(),
+                Job.status == "expired",
+                Job.platform.in_(DIRECT_ATS),
+                Job.expired_at >= datetime.now(timezone.utc) - timedelta(days=30),
+                select(CompanyATSBoard.id).where(
+                    CompanyATSBoard.company_id == Job.company_id,
+                    CompanyATSBoard.platform == Job.platform,
+                    CompanyATSBoard.is_active.is_(True),
+                ).exists(),
+            ).limit(1)
+        ).scalar_one_or_none()
+        if closed is not None:
+            return "skipped"
+
+    now = datetime.now(timezone.utc)
+
+    # F410: whose posting is this row? A sighting of someone else's row must
+    # not replace its link and text: 160+ live rows had an employer's id but
+    # an aggregator's URL.
+    if existing and not own_posting:
+        sighting = f"{board.platform}:{external_id}"
+        if existing.platform != board.platform:
+            cross_platform_sighting = sighting
+            carried_forward_also_seen = list((existing.raw_json or {}).get("_also_seen_on", []))
+            if is_direct(board.platform) and not is_direct(existing.platform):
+                # The employer's own posting has turned up for a job we only
+                # knew from a copy. Take it over.
+                cross_platform_sighting = f"{existing.platform}:{existing.external_id}"
+                _take_id(existing)
+            else:
+                if cross_platform_sighting not in carried_forward_also_seen:
+                    existing.raw_json = {
+                        **(existing.raw_json or {}),
+                        "_also_seen_on": [*carried_forward_also_seen, cross_platform_sighting],
+                    }
+                # A copy outliving the original doesn't keep it open.
+                if is_direct(board.platform) or not is_direct(existing.platform):
+                    existing.last_seen_at = now
+                return "updated"
+        elif feed_ids is not None:
+            if existing.external_id in feed_ids:
+                # Another opening with the same title (usually another
+                # city). The index allows one row; keep the one we have.
+                existing.last_seen_at = now
+                return "updated"
+            _take_id(existing)  # re-posted under a new id
 
     # Geography classification — both legacy bucket and new policy
     # are written. ``classify_remote_policy`` is the source of truth;
@@ -455,8 +569,6 @@ def _upsert_job(
     remote_policy_countries = normalise_countries(remote_policy_countries)
     geography_bucket = legacy_bucket_for(remote_policy, remote_policy_countries)
 
-    now = datetime.now(timezone.utc)
-
     if existing:
         # F353 self-heal: sheet rows ingested before google_sheet
         # joined the aggregator set were attributed to the board's
@@ -472,12 +584,14 @@ def _upsert_job(
             existing.company_id = company.id
         existing.title = title
         existing.title_normalized = title_normalized
-        existing.url = raw_job.get("url", existing.url)
+        existing.url = clip(raw_job.get("url") or existing.url, 1000)
         existing.location_raw = location_raw
         existing.remote_scope = remote_scope
-        existing.department = raw_job.get("department") or ""
-        existing.employment_type = raw_job.get("employment_type") or ""
-        existing.salary_range = raw_job.get("salary_range") or ""
+        existing.department = department
+        existing.employment_type = employment_type
+        existing.salary_range = salary_range
+        if existing.posted_at is None:
+            existing.posted_at = posted_at
         existing.matched_role = matched_role
         existing.role_cluster = role_cluster
         existing.geography_bucket = geography_bucket
@@ -529,26 +643,19 @@ def _upsert_job(
         job_id_for_desc = existing.id
         action = "updated"
     else:
-        posted_at = raw_job.get("posted_at")
-        if isinstance(posted_at, str):
-            try:
-                posted_at = datetime.fromisoformat(posted_at)
-            except (ValueError, TypeError):
-                posted_at = None
-
         job = Job(
             id=uuid.uuid4(),
             external_id=external_id,
             company_id=company.id,
             title=title,
             title_normalized=title_normalized,
-            url=raw_job.get("url", ""),
+            url=clip(raw_job.get("url"), 1000),
             platform=board.platform,
             location_raw=location_raw,
             remote_scope=remote_scope,
-            department=raw_job.get("department") or "",
-            employment_type=raw_job.get("employment_type") or "",
-            salary_range=raw_job.get("salary_range") or "",
+            department=department,
+            employment_type=employment_type,
+            salary_range=salary_range,
             geography_bucket=geography_bucket,
             remote_policy=remote_policy,
             remote_policy_countries=remote_policy_countries,
@@ -674,10 +781,12 @@ def _upsert_job(
                     (survivor.raw_json or {}).get("_also_seen_on", [])
                 )
                 survivor.last_seen_at = now
-                survivor.url = raw_job.get("url", survivor.url)
-                survivor.location_raw = location_raw
-                survivor.remote_scope = remote_scope
-                survivor.raw_json = raw_job.get("raw_json", {})
+                if board.platform == survivor.platform:
+                    # F410: only its own source may replace its content.
+                    survivor.url = clip(raw_job.get("url") or survivor.url, 1000)
+                    survivor.location_raw = location_raw
+                    survivor.remote_scope = remote_scope
+                    survivor.raw_json = raw_job.get("raw_json", {})
                 # Re-attach the prior sighting list + record the
                 # current platform:external_id sighting on top.
                 if carried_also_seen or board.platform != survivor.platform:
@@ -720,12 +829,136 @@ def _upsert_job(
     return action
 
 
+# Sources whose board list leaves out the job description, with a public
+# per-posting record that has it (and usually the posting date).
+_DETAIL_PLATFORMS = frozenset({"dover", "gem", "jobvite", "smartrecruiters", "bamboohr", "rippling"})
+_DETAIL_FETCHES_PER_SCAN = 25
+
+
+def _fill_details(session: Session, fetcher, board: CompanyATSBoard, raw_jobs: list[dict], cluster_config: dict | None) -> None:
+    """Fetch the full posting for relevant jobs we hold no description for (F410).
+
+    Without one, resume scoring has only the title to go on. Bounded per
+    scan; whatever is left is picked up by the next one.
+    """
+    if board.platform not in _DETAIL_PLATFORMS:
+        return
+    wanted = {}
+    for raw in raw_jobs:
+        if not raw.get("external_id") or not match_role_with_config(raw.get("title") or "", cluster_config)["role_cluster"]:
+            continue
+        if not extract_description(board.platform, raw.get("raw_json") or {})[1]:
+            wanted[raw["external_id"]] = raw
+    if not wanted:
+        return
+    have = set(session.execute(
+        select(Job.external_id).join(JobDescription, JobDescription.job_id == Job.id)
+        .where(Job.external_id.in_(list(wanted)), JobDescription.word_count > 0)
+    ).scalars().all())
+    for ext_id in [e for e in wanted if e not in have][:_DETAIL_FETCHES_PER_SCAN]:
+        try:
+            full = fetcher.fetch_one(board.slug, ext_id)
+        except Exception as exc:
+            logger.info("detail fetch failed for %s/%s %s: %s", board.platform, board.slug, ext_id, exc)
+            continue
+        if full:
+            raw = wanted[ext_id]
+            raw["raw_json"] = {**(raw.get("raw_json") or {}), **(full.get("raw_json") or {})}
+            raw["posted_at"] = raw.get("posted_at") or full.get("posted_at")
+
+
+def _find_company_by_name(session: Session, name: str) -> Company | None:
+    """Oldest match. Names are not unique (14 are duplicated in production),
+    and asking for exactly one raised and lost the job."""
+    return session.execute(
+        select(Company).where(Company.name == name).order_by(Company.created_at).limit(1)
+    ).scalar_one_or_none()
+
+
+def _distinct_boards(boards: list[CompanyATSBoard]) -> list[tuple[CompanyATSBoard, list[CompanyATSBoard]]]:
+    """``[(board, its duplicates)]``, employers' own boards first.
+
+    The same (platform, slug) is registered up to three times under
+    different companies; one read serves them all. Reading the employers'
+    boards before the aggregators means a new role is created from the
+    original posting, and the copies then attach to it.
+    """
+    groups: dict[tuple[str, str], list[CompanyATSBoard]] = {}
+    for board in boards:
+        groups.setdefault((board.platform, (board.slug or "").strip().lower()), []).append(board)
+    out = [(group[0], group[1:]) for group in groups.values()]
+    out.sort(key=lambda pair: not is_direct(pair[0].platform))
+    return out
+
+
+def _mark_duplicates_scanned(board: CompanyATSBoard, duplicates: list[CompanyATSBoard]) -> None:
+    for dup in duplicates:
+        dup.last_scanned_at = board.last_scanned_at
+        dup.consecutive_zero_scans = board.consecutive_zero_scans
+
+
+# Fetched ahead of the database work, a few at a time. Plain HTTP sources
+# only; the rest (Redis markers, browsers) run in line as before.
+_PREFETCH_PLATFORMS = DIRECT_ATS | {"himalayas", "workable_search", "remotedxb"}
+_PREFETCH_WORKERS = 4
+_PREFETCH_AHEAD = 6
+
+
+class _Prefetched:
+    """A fetch that ran on another thread. ``fetch`` hands back its result,
+    or raises what it raised."""
+
+    def __init__(self, platform: str, slug: str):
+        self.fetcher = _get_fetcher_for_platform(platform)
+        self._jobs: list[dict] | None = None
+        self._error: Exception | None = None
+        try:
+            with self.fetcher as f:
+                self._jobs = f.fetch(slug)
+        except Exception as exc:
+            self._error = exc
+
+    def fetch(self, slug: str) -> list[dict]:
+        if self._error is not None:
+            raise self._error
+        jobs, self._jobs = self._jobs or [], None
+        return jobs
+
+
+def _iter_prefetched(pairs):
+    """Yield ``(board, duplicates, prefetched | None)`` in order, keeping at
+    most ``_PREFETCH_AHEAD`` finished fetches in memory."""
+    from collections import deque
+
+    pending: deque = deque()
+    source = iter(pairs)
+    with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS, thread_name_prefix="fetch") as pool:
+        try:
+            while True:
+                while len(pending) < _PREFETCH_AHEAD:
+                    pair = next(source, None)
+                    if pair is None:
+                        break
+                    board, dups = pair
+                    ahead = board.platform in _PREFETCH_PLATFORMS and _get_fetcher_for_platform(board.platform) is not None
+                    pending.append((board, dups, pool.submit(_Prefetched, board.platform, board.slug) if ahead else None))
+                if not pending:
+                    return
+                board, dups, future = pending.popleft()
+                yield board, dups, future.result() if future else None
+        finally:
+            for _, _, future in pending:
+                if future:
+                    future.cancel()
+
+
 def _scan_board(
     session: Session,
     board: CompanyATSBoard,
     cluster_config: dict | None = None,
     approved_roles_set: set[str] | None = None,
     signals_cache: dict | None = None,
+    prefetched: "_Prefetched | None" = None,
 ) -> dict:
     """Scan a single ATS board and return scan statistics.
 
@@ -738,7 +971,7 @@ def _scan_board(
     """
     stats = {"jobs_found": 0, "new_jobs": 0, "updated_jobs": 0, "skipped_jobs": 0, "errors": 0, "error_message": ""}
 
-    fetcher = _get_fetcher_for_platform(board.platform)
+    fetcher = prefetched.fetcher if prefetched else _get_fetcher_for_platform(board.platform)
     if not fetcher:
         stats["errors"] = 1
         stats["error_message"] = f"No fetcher for platform: {board.platform}"
@@ -775,8 +1008,14 @@ def _scan_board(
         # caller's ScanLog row lives in the outer, untouched transaction,
         # so its later `session.commit()` persists the real error.
         with session.begin_nested():
-            raw_jobs = fetcher.fetch(board.slug)
+            raw_jobs = (prefetched or fetcher).fetch(board.slug)
             stats["jobs_found"] = len(raw_jobs)
+
+            # F410: an outage is not an empty board. Counting it as one
+            # switched boards off; log it as the failure it is.
+            failure = getattr(fetcher, "transient_failure", "")
+            if not raw_jobs and isinstance(failure, str) and failure:
+                raise RuntimeError(f"fetch failed: {failure}")
 
             # F252 diagnostic plumbing: when a fetcher exposes
             # ``last_diagnostic`` (HackerNewsFetcher does today; future
@@ -811,6 +1050,8 @@ def _scan_board(
                 # happens inside the fetcher (dc:creator first, then
                 # description-body regex, then "unknown").
                 "workingnomads",
+                # F410 — Workable's search across all its employers.
+                "workable_search",
             }
             # F353: google_sheet boards are aggregators too — every row
             # names its own employer — but their slug is the sheet ID
@@ -821,6 +1062,9 @@ def _scan_board(
             is_aggregator = (
                 board.platform in _AGGREGATOR_PLATFORMS and board.slug == "__all__"
             ) or board.platform == "google_sheet"
+
+            feed_ids = {str(r.get("external_id")) for r in raw_jobs if r.get("external_id")}
+            _fill_details(session, fetcher, board, raw_jobs, cluster_config)
 
             for raw_job in raw_jobs:
                 try:
@@ -901,9 +1145,7 @@ def _scan_board(
                                 select(Company).where(Company.slug == agg_slug)
                             ).scalar_one_or_none()
                             if not existing_co:
-                                existing_co = session.execute(
-                                    select(Company).where(Company.name == agg_company_name)
-                                ).scalar_one_or_none()
+                                existing_co = _find_company_by_name(session, agg_company_name)
                             if existing_co:
                                 job_company = existing_co
                             else:
@@ -927,9 +1169,7 @@ def _scan_board(
                                         select(Company).where(Company.slug == agg_slug)
                                     ).scalar_one_or_none()
                                     if not existing_co:
-                                        existing_co = session.execute(
-                                            select(Company).where(Company.name == agg_company_name)
-                                        ).scalar_one_or_none()
+                                        existing_co = _find_company_by_name(session, agg_company_name)
                                     if existing_co:
                                         job_company = existing_co
                                     else:
@@ -954,6 +1194,7 @@ def _scan_board(
                             session, job_company, board, raw_job, cluster_config,
                             approved_roles_set=approved_roles_set,
                             signals_cache=signals_cache,
+                            feed_ids=feed_ids,
                         )
                     if result == "new":
                         stats["new_jobs"] += 1
@@ -1030,7 +1271,7 @@ def scan_all_platforms(self):
 
         total_stats = {"jobs_found": 0, "new_jobs": 0, "updated_jobs": 0, "errors": 0}
 
-        for board in boards:
+        for board, duplicates, prefetched in _iter_prefetched(_distinct_boards(boards)):
             scan_log = ScanLog(
                 id=uuid.uuid4(),
                 source=f"{board.platform}/{board.slug}",
@@ -1044,7 +1285,9 @@ def scan_all_platforms(self):
                 session, board, cluster_config,
                 approved_roles_set=approved_roles_set,
                 signals_cache=signals_cache,
+                prefetched=prefetched,
             )
+            _mark_duplicates_scanned(board, duplicates)
             board_duration = int((time.time() - board_start) * 1000)
 
             scan_log.completed_at = datetime.now(timezone.utc)
@@ -1114,7 +1357,7 @@ def scan_platform(self, platform_name: str):
 
         total_stats = {"jobs_found": 0, "new_jobs": 0, "updated_jobs": 0, "errors": 0}
 
-        for board in boards:
+        for board, duplicates, prefetched in _iter_prefetched(_distinct_boards(boards)):
             scan_log = ScanLog(
                 id=uuid.uuid4(),
                 source=f"{board.platform}/{board.slug}",
@@ -1128,7 +1371,9 @@ def scan_platform(self, platform_name: str):
                 session, board, cluster_config,
                 approved_roles_set=approved_roles_set,
                 signals_cache=signals_cache,
+                prefetched=prefetched,
             )
+            _mark_duplicates_scanned(board, duplicates)
             board_duration = int((time.time() - board_start) * 1000)
 
             scan_log.completed_at = datetime.now(timezone.utc)
@@ -1305,5 +1550,54 @@ def scan_single_company(self, company_id: str):
         logger.exception("scan_single_company %s failed: %s", company_id, e)
         session.rollback()
         raise self.retry(exc=e, countdown=60)
+    finally:
+        session.close()
+
+
+@celery_app.task(name="app.workers.tasks.scan_task.recheck_inactive_boards", acks_late=False, soft_time_limit=1500, time_limit=1800)
+def recheck_inactive_boards() -> dict:
+    """Weekly: switch boards back on if they have postings again (F410).
+
+    Only boards this module switched off; one an admin paused has no
+    ``auto:`` reason and stays off.
+    """
+    session = SyncSession()
+    try:
+        active = {
+            (p, (s or "").strip().lower()) for p, s in session.execute(
+                select(CompanyATSBoard.platform, CompanyATSBoard.slug).where(CompanyATSBoard.is_active.is_(True))
+            ).all()
+        }
+        off = session.execute(
+            select(CompanyATSBoard).where(
+                CompanyATSBoard.is_active.is_(False),
+                CompanyATSBoard.deactivated_reason.like("auto:%"),
+                CompanyATSBoard.platform.in_(DIRECT_ATS),
+            )
+        ).scalars().all()
+        candidates = [b for b, _ in _distinct_boards(off) if (b.platform, (b.slug or "").strip().lower()) not in active]
+        back: list[str] = []
+        checked = 0
+        try:
+            for board, _dups, fetched in _iter_prefetched([(b, []) for b in candidates]):
+                checked += 1
+                try:
+                    found = bool(fetched and fetched.fetch(board.slug))
+                except SoftTimeLimitExceeded:
+                    raise
+                except Exception:
+                    found = False
+                if found:
+                    board.is_active = True
+                    board.consecutive_zero_scans = 0
+                    board.deactivated_reason = ""
+                    back.append(f"{board.platform}/{board.slug}")
+                    session.commit()
+        except SoftTimeLimitExceeded:
+            # Each board is saved as it is found, so nothing is lost.
+            session.rollback()
+            logger.warning("recheck_inactive_boards: out of time after %d of %d", checked, len(candidates))
+        logger.info("recheck_inactive_boards: %d checked, %d switched back on: %s", checked, len(back), back)
+        return {"checked": checked, "reactivated": back}
     finally:
         session.close()

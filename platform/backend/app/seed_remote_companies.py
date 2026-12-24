@@ -194,6 +194,9 @@ REMOTE_COMPANIES = [
     # RemoteOK (aggregator - __all__ fetches all remote jobs)
     {"name": "RemoteOK", "platform": "remoteok", "slug": "__all__"},
 
+    # Workable job search (every employer on Workable, remote infra/security roles)
+    {"name": "Workable Job Search", "platform": "workable_search", "slug": "__all__"},
+
     # Remotive (aggregator - __all__ fetches all remote jobs)
     {"name": "Remotive", "platform": "remotive", "slug": "__all__"},
 

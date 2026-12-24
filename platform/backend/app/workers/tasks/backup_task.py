@@ -7,7 +7,6 @@ files, and records the outcome in the scan_logs table.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import logging
@@ -27,6 +26,9 @@ logger = logging.getLogger(__name__)
 # ── configuration ─────────────────────────────────────────────────────────────
 BACKUP_ROOT = Path(os.getenv("BACKUP_DIR", "/app/backups"))
 KEEP_LAST   = int(os.getenv("BACKUP_KEEP_LAST", "3"))  # Sarthak, 2026-09-11: daily backup, keep the last 3
+# F410: a dump takes ~13 minutes at today's size. The old 600s limit had
+# failed every nightly backup since 22 November.
+DUMP_TIMEOUT_S = int(os.getenv("BACKUP_TIMEOUT_SECONDS", "5400"))
 PG_HOST     = os.getenv("POSTGRES_HOST", "postgres")
 PG_PORT     = os.getenv("POSTGRES_PORT", "5432")
 PG_DB       = os.getenv("POSTGRES_DB",  "jobplatform")
@@ -78,6 +80,47 @@ def _alembic_rev(env: dict) -> str:
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
 
+def _is_complete(d: Path) -> bool:
+    """The manifest is written last, so its presence means the rest is there."""
+    return (d / "manifest.json").exists()
+
+
+def _dated_dirs(backup_root: Path) -> list[Path]:
+    return sorted((d for d in backup_root.iterdir() if d.is_dir() and d.name[:1].isdigit()), reverse=True)
+
+
+def _require_space(backup_root: Path) -> None:
+    """Stop before filling the disk the database itself lives on."""
+    last = next((d for d in _dated_dirs(backup_root) if _is_complete(d)), None)
+    if last is None:
+        return
+    need = int(1.5 * sum(f.stat().st_size for f in last.iterdir() if f.is_file()))
+    free = shutil.disk_usage(backup_root).free
+    if free < need:
+        raise RuntimeError(f"not enough disk for a backup: {free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed")
+
+
+def _write_sql_copy(dump_file: Path, sql_file: Path, timeout: int) -> None:
+    """Plain-SQL copy, produced from the dump just written.
+
+    Reading the dump end to end is also what proves it is complete: a
+    truncated file still lists its contents, but fails here.
+    """
+    with open(sql_file, "wb") as out:
+        restore = subprocess.Popen(["pg_restore", "-f", "-", str(dump_file)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pack = subprocess.Popen(["gzip", "-6"], stdin=restore.stdout, stdout=out)
+        restore.stdout.close()  # type: ignore[union-attr]
+        try:
+            _, err = restore.communicate(timeout=timeout)
+            pack.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            restore.kill()
+            pack.kill()
+            raise
+    if restore.returncode != 0 or pack.returncode != 0:
+        raise RuntimeError(f"dump is not readable (pg_restore {restore.returncode}, gzip {pack.returncode}): {(err or b'').decode()[:300]}")
+
+
 def _rotate(backup_root: Path, keep: int) -> int:
     """Rotate stale backups, keeping the most recent ``keep`` of each kind.
 
@@ -106,10 +149,9 @@ def _rotate(backup_root: Path, keep: int) -> int:
 
     # 1. Dated subdirs — the original behaviour.
     try:
-        dirs = sorted(
-            [d for d in backup_root.iterdir() if d.is_dir() and d.name[0].isdigit()],
-            reverse=True,
-        )
+        # F410: count complete backups only. A run of failed ones used to
+        # push the good ones out.
+        dirs = [d for d in _dated_dirs(backup_root) if _is_complete(d)]
         for old in dirs[keep:]:
             shutil.rmtree(old, ignore_errors=True)
             logger.info("Rotated old backup dir: %s", old.name)
@@ -151,8 +193,8 @@ def run_backup(self, label: str = "scheduled") -> dict:
     lock in the outermost ``finally`` so back-to-back manual +
     nightly backups are possible once one finishes. The endpoint
     in monitoring.py acquires the lock before queueing; if this
-    task crashes before reaching the release, the lock's TTL (10
-    min) is the safety valve.
+    task crashes before reaching the release, the lock's TTL is the
+    safety valve.
     """
     from app.utils.scan_lock import release_scan_lock
 
@@ -167,6 +209,8 @@ def run_backup(self, label: str = "scheduled") -> dict:
     dump_bytes = 0
 
     try:
+        _require_space(BACKUP_ROOT)
+
         # 1. Row counts before dump
         table_counts = _row_counts(env)
         total_rows   = sum(t["rows"] for t in table_counts)
@@ -178,10 +222,10 @@ def run_backup(self, label: str = "scheduled") -> dict:
             [
                 "pg_dump",
                 "-h", PG_HOST, "-p", PG_PORT, "-U", PG_USER, "-d", PG_DB,
-                "--format=custom", "--compress=9", "--no-password",
+                "--format=custom", "--compress=6", "--no-password",
                 "-f", str(dump_file),
             ],
-            env=env, capture_output=True, text=True, timeout=600,
+            env=env, capture_output=True, text=True, timeout=DUMP_TIMEOUT_S,
         )
         if result.returncode != 0:
             raise RuntimeError(f"pg_dump failed: {result.stderr[:500]}")
@@ -190,17 +234,7 @@ def run_backup(self, label: str = "scheduled") -> dict:
 
         # 3. Plain SQL gzip (human-readable emergency copy)
         sql_file = dest / "jobplatform.sql.gz"
-        pg_proc  = subprocess.Popen(
-            ["pg_dump", "-h", PG_HOST, "-p", PG_PORT, "-U", PG_USER, "-d", PG_DB,
-             "--format=plain", "--no-password"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        with gzip.open(sql_file, "wb", compresslevel=9) as gz_out:
-            for chunk in pg_proc.stdout:  # type: ignore[union-attr]
-                gz_out.write(chunk)
-        pg_proc.wait(timeout=600)
-        if pg_proc.returncode != 0:
-            raise RuntimeError(f"pg_dump (SQL) failed: {pg_proc.stderr.read().decode()[:300]}")  # type: ignore[union-attr]
+        _write_sql_copy(dump_file, sql_file, DUMP_TIMEOUT_S)
         logger.info("SQL dump complete: %s (%.1f MB)", sql_file.name, sql_file.stat().st_size / 1024 / 1024)
 
         # 4. Checksums
@@ -237,9 +271,9 @@ def run_backup(self, label: str = "scheduled") -> dict:
         status    = "error"
         error_msg = str(exc)
         logger.exception("Backup failed: %s", exc)
-        # Partial backup dir cleanup
-        if dest.exists() and not any(dest.iterdir()):
-            shutil.rmtree(dest, ignore_errors=True)
+        # This run's own half-written files. Left behind, they looked like
+        # backups and used 3 GB a night.
+        shutil.rmtree(dest, ignore_errors=True)
 
     # 7. Record in scan_logs
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()

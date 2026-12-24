@@ -77,6 +77,22 @@ class BambooHRFetcher(BaseFetcher):
         logger.warning("BambooHR %s: all endpoints failed", slug)
         return []
 
+    def fetch_one(self, slug: str, external_id: str) -> dict | None:
+        """The posting's own record: description and posting date (F410)."""
+        job_id = external_id.removeprefix(f"bamboo-{slug}-")
+        try:
+            resp = self._get_client().get(
+                f"https://{slug}.bamboohr.com/careers/{job_id}/detail", headers={"Accept": "application/json"},
+            )
+            if resp.status_code != 200:
+                return None
+            raw = (resp.json().get("result") or {}).get("jobOpening") or {}
+        except (httpx.RequestError, ValueError, AttributeError):
+            return None
+        if not raw.get("jobOpeningName") or (raw.get("jobOpeningStatus") or "Open") != "Open":
+            return None
+        return self._normalize({**raw, "id": job_id}, slug)
+
     def _normalize(self, raw: dict[str, Any], slug: str) -> dict:
         job_id = str(raw.get("id", ""))
 
@@ -87,7 +103,7 @@ class BambooHRFetcher(BaseFetcher):
         if isinstance(location_city, dict):
             city = location_city.get("city", "")
             state = location_city.get("state", "")
-            country = location_city.get("country", "")
+            country = location_city.get("country", "") or location_city.get("addressCountry", "")
             location_name = ", ".join(p for p in [city, state, country] if p)
         elif isinstance(location_city, str):
             location_name = location_city
@@ -101,6 +117,8 @@ class BambooHRFetcher(BaseFetcher):
         job_url = f"https://{slug}.bamboohr.com/careers/{job_id}" if job_id else ""
 
         remote_scope = self._detect_remote_scope(location_name, title)
+        if not remote_scope:  # BambooHR: 0 on site, 1 remote, 2 hybrid
+            remote_scope = {"1": "remote", "2": "hybrid"}.get(str(raw.get("locationType") or ""), "")
 
         return {
             "external_id": f"bamboo-{slug}-{job_id}",
@@ -112,5 +130,6 @@ class BambooHRFetcher(BaseFetcher):
             "remote_scope": remote_scope,
             "department": department,
             "employment_type": employment_status,
+            "posted_at": raw.get("datePosted") or "",
             "raw_json": raw,
         }
