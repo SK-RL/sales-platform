@@ -92,6 +92,9 @@ class FakeSession:
     def commit(self):
         self.committed = True
 
+    def refresh(self, obj):
+        pass
+
 
 def _job():
     return Row(id=uuid.uuid4(), url="https://himalayas.app/x", platform="himalayas", title="Penetration Tester",
