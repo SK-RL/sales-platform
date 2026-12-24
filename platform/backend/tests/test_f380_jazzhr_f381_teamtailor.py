@@ -157,6 +157,7 @@ class TestPasteTimeBudget:
             apply_url = apply_platform = resolved_job_id = apply_resolve_status = apply_resolved_at = None
         class S:
             def commit(self): pass
+            def refresh(self, obj): pass
         out = ar.resolve_job(S(), Row())
         assert called["page"] == 0 and out["status"] == "unmatched"
 

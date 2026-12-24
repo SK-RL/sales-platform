@@ -170,10 +170,13 @@ def resolve_job(session, job, skip_page: bool = False, force_page: bool = False)
         res = Resolution("blocked", detail="page fetch skipped: this aggregator challenges every server fetch")
     else:
         res = resolve_page(job.url)
-    job.apply_resolve_status = res.status
-    job.apply_resolved_at = datetime.now(timezone.utc)
-    job.apply_url = res.apply_url
-    job.apply_platform = res.platform
+    # F412: write nothing to ``job`` until both lookups are done. They save
+    # through their own connection and may update this very row (the
+    # employer's posting takes over its repost). With the row already
+    # changed here, that update waited on us and we waited on it: the
+    # hourly run froze on one job until it was killed, and began the next
+    # hour with the same job.
+    status, apply_url, apply_platform = res.status, res.apply_url, res.platform
     resolved_job_id = None
     if res.status == "resolved" and res.apply_url:
         try:
@@ -182,7 +185,7 @@ def resolve_job(session, job, skip_page: bool = False, force_page: bool = False)
         except OwnLinkError as exc:
             # The board exists but the posting has gone, or the board is
             # private: a real employer link we can't drive after all.
-            job.apply_resolve_status = "external"
+            status = "external"
             res.detail = exc.detail
     timings: dict = {}
     if resolved_job_id is None:
@@ -192,15 +195,19 @@ def resolve_job(session, job, skip_page: bool = False, force_page: bool = False)
             logger.warning("company_lookup failed for job %s", job.id, exc_info=True)
             found = None
         if found:
-            job.apply_url = found["apply_url"]
-            job.apply_platform = found["platform"]
+            apply_url, apply_platform = found["apply_url"], found["platform"]
             resolved_job_id = found.get("resolved_job_id")
-            job.apply_resolve_status = "resolved" if resolved_job_id else "external"
+            status = "resolved" if resolved_job_id else "external"
             res.detail = f"matched by company + title via {found['via']}" + (f"; own-link: {found['detail']}" if found.get("detail") else "")
-        elif job.apply_resolve_status == "blocked":
-            job.apply_resolve_status = "unmatched"
+        elif status == "blocked":
+            status = "unmatched"
+    session.refresh(job)  # the lookup may have changed the row
+    job.apply_resolve_status = status
+    job.apply_resolved_at = datetime.now(timezone.utc)
+    job.apply_url = apply_url
+    job.apply_platform = apply_platform
     # What happened, on the row, so production can be read without logs.
-    job.raw_json = {**(job.raw_json or {}), "apply_resolve": {"status": job.apply_resolve_status, "detail": res.detail,
+    job.raw_json = {**(job.raw_json or {}), "apply_resolve": {"status": status, "detail": res.detail,
                                                               "timings": timings, "at": job.apply_resolved_at.isoformat()}}
     if resolved_job_id:
         import uuid as _uuid

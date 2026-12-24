@@ -78,6 +78,9 @@ class FakeSession:
     def commit(self):
         self.committed = True
 
+    def refresh(self, obj):
+        pass
+
 
 def _job():
     # remoteok, not himalayas: F376b skips the page for aggregators known
