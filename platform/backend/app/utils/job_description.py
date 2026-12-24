@@ -37,7 +37,7 @@ _HTML_KEYS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
     "lever": ("description", "descriptionBody"),
     "ashby": ("descriptionHtml", "description"),
     "workable": ("full_description", "description"),
-    "bamboohr": ("jobOpeningDescription",),
+    "bamboohr": ("jobOpeningDescription", "description"),
     "jobvite": ("description", "summary"),
     "recruitee": ("description",),
     "wellfound": ("description",),

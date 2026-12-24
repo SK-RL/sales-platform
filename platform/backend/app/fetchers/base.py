@@ -1,7 +1,59 @@
+import logging
+import time
 from abc import ABC, abstractmethod
 from typing import Optional
 
 import httpx
+
+logger = logging.getLogger(__name__)
+
+# F410: answers that mean "ask again", as opposed to "there is nothing here".
+_TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+
+
+class RetryingTransport(httpx.HTTPTransport):
+    """Retries short outages, and remembers one that did not clear (F410).
+
+    Every fetcher turns an HTTP error into an empty list, which the scanner
+    then read as "this employer has no jobs": five in a row switched the
+    board off for good. ``failure`` lets the scanner tell the two apart.
+    Only reads are retried, except on a refusal (429), where nothing ran.
+    """
+
+    MAX_ATTEMPTS = 3
+    MAX_WAIT_S = 30.0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failure: str = ""
+
+    def _wait(self, attempt: int, retry_after: str = "") -> None:
+        delay = 2.0 * (2 ** attempt)
+        if retry_after.strip().isdigit():
+            delay = max(delay, float(retry_after))
+        time.sleep(min(delay, self.MAX_WAIT_S))
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        for attempt in range(self.MAX_ATTEMPTS):
+            last = attempt == self.MAX_ATTEMPTS - 1
+            try:
+                response = super().handle_request(request)
+            except httpx.TransportError as exc:
+                if last or request.method != "GET":
+                    self.failure = f"{type(exc).__name__} from {request.url.host}"
+                    raise
+                self._wait(attempt)
+                continue
+            if response.status_code not in _TRANSIENT_STATUS:
+                return response
+            if last or (request.method != "GET" and response.status_code != 429):
+                self.failure = f"HTTP {response.status_code} from {request.url.host}"
+                return response
+            retry_after = response.headers.get("retry-after", "")
+            response.close()
+            logger.info("HTTP %s from %s; retrying", response.status_code, request.url.host)
+            self._wait(attempt, retry_after)
+        raise AssertionError("unreachable")
 
 
 class BaseFetcher(ABC):
@@ -26,12 +78,22 @@ class BaseFetcher(ABC):
         """Return the injected client or create a new one."""
         if self._client:
             return self._client
+        if getattr(self, "_created_client", None) is not None:
+            return self._created_client
+        self._transport = RetryingTransport()
         self._created_client = httpx.Client(
             timeout=30,
             follow_redirects=True,
+            transport=self._transport,
             headers={"User-Agent": self._DEFAULT_UA},
         )
         return self._created_client
+
+    @property
+    def transient_failure(self) -> str:
+        """Why a request failed for a reason that says nothing about the
+        board (rate limit, outage, network), or ""."""
+        return getattr(getattr(self, "_transport", None), "failure", "") or ""
 
     @abstractmethod
     def fetch(self, slug: str) -> list[dict]:
@@ -124,3 +186,4 @@ class BaseFetcher(ABC):
     def __exit__(self, *args):
         if self._own_client and hasattr(self, "_created_client"):
             self._created_client.close()
+            del self._created_client  # so a later call opens a fresh one

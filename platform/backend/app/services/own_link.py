@@ -121,7 +121,9 @@ def _external_id(platform: str, slug: str, token: str) -> str | None:
     if platform == "smartrecruiters":
         return f"sr-{token}"
     if platform == "himalayas":
-        return f"himalayas-{token}"  # fetcher: guid's last path segment
+        from app.fetchers.himalayas import external_id_for
+
+        return external_id_for(slug, token)
     return None  # recruitee: URL slug ≠ API id
 
 

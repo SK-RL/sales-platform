@@ -141,5 +141,6 @@ class GemFetcher(BaseFetcher):
             "remote_scope": "remote" if remote else "",
             "department": (dept.get("name") if isinstance(dept, dict) else "") or "",
             "employment_type": (job.get("employmentType") or "").replace("_", " ").title(),
+            "posted_at": raw.get("firstPublishedTsSec") or "",
             "raw_json": {"id": ext, "company_name": job.get("teamDisplayName") or "", "gem_id": raw.get("id")},
         }

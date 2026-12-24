@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import time
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import select
 
 from app.services.aggregator_resolver import AGGREGATOR_PLATFORMS, resolve_job
@@ -25,6 +26,10 @@ BATCH = 40
 PAUSE_SECONDS = 1.5
 MIN_SCORE = 70
 BLOCKED_STREAK_STOP = 3
+# F410: stop taking new jobs after this long. A batch often outran the hard
+# limit (~14 worker kills a day), and each kill cost the heavy queue 25
+# minutes. What is left goes first in the next hourly run.
+RUN_BUDGET_SECONDS = 900
 _STATUSES = ("new", "under_review", "accepted")
 
 
@@ -56,7 +61,11 @@ def resolve_aggregator_links(limit: int = BATCH) -> dict:
             .limit(limit)
         ).scalars().all()
         blocked_streak = 0
+        started = time.monotonic()
         for i, job in enumerate(jobs):
+            if time.monotonic() - started > RUN_BUDGET_SECONDS:
+                counts["left_for_next_run"] = len(jobs) - i
+                break
             # Measured on production 2026-09-11: Himalayas answers the VM
             # with Cloudflare's challenge on every page (6/6), and a real
             # browser doesn't clear it either. After three in a row stop
@@ -68,6 +77,12 @@ def resolve_aggregator_links(limit: int = BATCH) -> dict:
                 counts[out["status"]] = counts.get(out["status"], 0) + 1
                 page_blocked = out.get("detail", "").startswith("aggregator challenged") or skip_page
                 blocked_streak = blocked_streak + 1 if page_blocked else 0
+            except SoftTimeLimitExceeded:
+                # Is an Exception, so the handler below used to swallow it
+                # and carry on until the worker was killed.
+                session.rollback()
+                counts["left_for_next_run"] = len(jobs) - i
+                break
             except Exception:
                 session.rollback()
                 logger.warning("aggregator: unexpected failure on job %s", job.id, exc_info=True)

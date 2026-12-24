@@ -37,12 +37,12 @@ from app.fetchers.base import BaseFetcher
 
 logger = logging.getLogger(__name__)
 
-API_URL = "https://www.remotedxb.com/api/v1/listings"
+API_URL = "https://www.remotedxb.com/api/v1/listings?per_page=100"
 
-# 10 jobs/page × 100 = up to 1000 jobs/scan. The board is ordered
-# newest-first, so the freshest postings are always covered; the
-# upsert-on-external-id semantics let later scans reach deeper.
-_MAX_PAGES = 100
+# F410: the API allows 20 requests a minute. At its default 10 jobs a page the
+# scan was refused after ~200 jobs; 20 pages of 100 cover the newest 2,000
+# (of ~2,750) without ever waiting.
+_MAX_PAGES = 20
 
 # Two-letter country code → a location string the classifier recognises.
 _CC_TO_LOCATION = {"AE": "United Arab Emirates"}
@@ -128,6 +128,8 @@ class RemoteDXBFetcher(BaseFetcher):
         if not location_raw:
             cc = (raw.get("primary_country_code") or "").strip().upper()
             location_raw = _CC_TO_LOCATION.get(cc, cc)
+        if not location_raw and raw.get("is_global") is True and remote_scope == "remote":
+            location_raw = "Worldwide"
 
         commitment = raw.get("commitment")
         emp = commitment.get("name", "") if isinstance(commitment, dict) else ""
@@ -153,6 +155,10 @@ class RemoteDXBFetcher(BaseFetcher):
                 "remote_status_label": label,
                 "primary_country_code": raw.get("primary_country_code"),
                 "location": location_raw,
+                "description": "\n".join(
+                    [raw.get("description") or ""]
+                    + [f"<p>{r}</p>" for r in raw.get("requirements") or [] if isinstance(r, str)]
+                ).strip(),
             },
         }
 

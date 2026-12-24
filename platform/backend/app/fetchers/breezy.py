@@ -18,7 +18,7 @@ from app.fetchers.base import BaseFetcher
 
 logger = logging.getLogger(__name__)
 
-API_URL = "https://{slug}.breezy.hr/json"
+API_URL = "https://{slug}.breezy.hr/json?verbose=true"  # verbose adds the description
 
 
 class BreezyFetcher(BaseFetcher):

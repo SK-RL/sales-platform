@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import httpx
 
@@ -11,11 +13,32 @@ from app.fetchers.base import BaseFetcher
 
 logger = logging.getLogger(__name__)
 
-# Himalayas API docs: https://himalayas.app/jobs/api
-# For company-specific jobs: /api/v1/jobs?company_slug={slug}
-# Returns: { jobs: [...], pagination: {...} }
-API_URL = "https://himalayas.app/jobs/api?limit=100&offset={offset}"
-COMPANY_API_URL = "https://himalayas.app/jobs/api?company_slug={slug}&limit=100&offset={offset}"
+# Browse feed, newest first: https://himalayas.app/jobs/api
+# 20 jobs a page whatever ``limit`` says. ``offset`` is deprecated and will be
+# removed (announced 21 Aug 2026), so pages follow ``nextCursor``.
+API_URL = "https://himalayas.app/jobs/api"
+SEARCH_URL = "https://himalayas.app/jobs/api/search"
+
+# F410. The feed holds ~120k jobs and answers 429 after ~240 pages, so "read
+# it all" always meant "stop wherever the rate limit hits". Read a fixed
+# window instead: scans run every 8h, so 26h covers three missed ones.
+FEED_WINDOW = timedelta(hours=26)
+
+# The roles the team works on, searched directly. This is what finds a
+# relevant job the browse window missed (after an outage, say).
+SEARCH_QUERIES: tuple[str, ...] = (
+    "devops", "site reliability", "platform engineer", "cloud engineer",
+    "infrastructure engineer", "kubernetes", "security engineer",
+    "devsecops", "cybersecurity", "security analyst",
+)
+SEARCH_PAGES = 3
+
+
+def external_id_for(company_slug: str, job_slug: str) -> str:
+    """The employer is part of the id. Job slugs alone repeat across
+    employers ("devops-engineer"), and the second employer's job used to
+    overwrite the first's: 288 live rows named the wrong company."""
+    return f"himalayas-{company_slug}--{job_slug}"
 
 
 class HimalayasFetcher(BaseFetcher):
@@ -23,59 +46,60 @@ class HimalayasFetcher(BaseFetcher):
 
     PLATFORM = "himalayas"
 
-    # Safety ceiling. Per-company calls pass a slug so the catalog is small;
-    # the aggregator __all__ path pulls the whole board, which recently
-    # exceeded the old 1020 cap and got the scan stuck on the first 1020
-    # rows every run (regression finding 17). Raising to 20k covers the
-    # whole current catalog with headroom and still bounds the worst case
-    # if the API misreports `totalCount`.
+    # Safety ceiling on one scan (regression finding 17), in case dates or
+    # the cursor ever stop bounding the walk.
     _MAX_JOBS_PER_SCAN = 20000
 
     def fetch(self, slug: str) -> list[dict]:
-        client = self._get_client()
-        all_jobs = []
-        offset = 0
+        whole_board = slug == "__all__"
+        jobs: dict[str, dict] = {}
 
-        while True:
-            if slug == "__all__":
-                url = API_URL.format(offset=offset)
-            else:
-                url = COMPANY_API_URL.format(slug=slug, offset=offset)
+        def _add(raws: list[dict]) -> None:
+            for raw in raws:
+                job = self._normalize(raw, "" if whole_board else slug)
+                jobs.setdefault(job["external_id"], job)
 
-            try:
-                resp = client.get(url)
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                logger.warning("Himalayas %s returned %s", slug, exc.response.status_code)
+        params: dict[str, Any] = {} if whole_board else {"company_slug": slug}
+        oldest = (datetime.now(timezone.utc) - FEED_WINDOW).timestamp() if whole_board else 0
+        read = 0
+        while read < self._MAX_JOBS_PER_SCAN:
+            data = self._page(API_URL, params, slug)
+            raws = (data or {}).get("jobs") or []
+            if not raws:
                 break
-            except httpx.RequestError as exc:
-                logger.warning("Himalayas %s request failed: %s", slug, exc)
+            _add(raws)
+            read += len(raws)
+            dates = [r["pubDate"] for r in raws if isinstance(r.get("pubDate"), (int, float))]
+            if dates and max(dates) < oldest:
                 break
+            cursor = data.get("nextCursor")
+            if not cursor or cursor == params.get("cursor"):
+                break
+            params = {**params, "cursor": cursor}
 
+        if whole_board:
+            for query in SEARCH_QUERIES:
+                for page in range(1, SEARCH_PAGES + 1):
+                    data = self._page(SEARCH_URL, {"q": query, "sort": "recent", "page": page}, slug)
+                    raws = (data or {}).get("jobs") or []
+                    _add(raws)
+                    if len(raws) < 20:
+                        break
+        logger.info("Himalayas %s fetched %d jobs", slug, len(jobs))
+        return list(jobs.values())
+
+    def _page(self, url: str, params: dict, slug: str) -> dict | None:
+        try:
+            resp = self._get_client().get(url, params=params)
+            resp.raise_for_status()
             data = resp.json()
-            jobs = data.get("jobs", [])
-            if not jobs:
-                break
-
-            all_jobs.extend([self._normalize(job, slug) for job in jobs])
-
-            # API returns totalCount at top level or in pagination
-            pagination = data.get("pagination", {})
-            total = data.get("totalCount") or pagination.get("totalCount", 0)
-            if offset + len(jobs) >= total:
-                break
-            offset += len(jobs)
-
-            # Safety ceiling — bounds runaway pagination if the API lies
-            # about totalCount. See _MAX_JOBS_PER_SCAN note above.
-            if offset >= self._MAX_JOBS_PER_SCAN:
-                logger.warning(
-                    "Himalayas %s hit pagination safety ceiling at offset=%s",
-                    slug, offset,
-                )
-                break
-
-        return all_jobs
+        except httpx.HTTPStatusError as exc:
+            logger.warning("Himalayas %s returned %s", slug, exc.response.status_code)
+            return None
+        except (httpx.RequestError, ValueError) as exc:
+            logger.warning("Himalayas %s request failed: %s", slug, exc)
+            return None
+        return data if isinstance(data, dict) else None
 
     def _normalize(self, raw: dict[str, Any], slug: str) -> dict:
         title = raw.get("title", "")
@@ -89,7 +113,13 @@ class HimalayasFetcher(BaseFetcher):
         elif raw.get("locationRestrictions"):
             restrictions = raw["locationRestrictions"]
             if isinstance(restrictions, list):
-                location_parts.extend(str(r) for r in restrictions[:3])
+                # F410: alphabetical, and "open to everyone" is spelled out
+                # as 100+ countries. Keeping three turned those into
+                # "Afghanistan, Albania, Algeria".
+                if len(restrictions) >= 100:
+                    location_parts.append("Worldwide")
+                else:
+                    location_parts.extend(str(r) for r in restrictions)
 
         location_raw = ", ".join(location_parts) if location_parts else ""
 
@@ -101,13 +131,13 @@ class HimalayasFetcher(BaseFetcher):
             or raw.get("url", "")
         )
 
-        # Generate a unique external ID from guid or title+company
-        guid = raw.get("guid", "")
-        if guid:
-            # Extract the slug from the guid URL
-            ext_id = guid.rstrip("/").split("/")[-1]
+        guid = (raw.get("guid") or "").rstrip("/")
+        m = re.search(r"/companies/([^/?#]+)/jobs/([^/?#]+)", guid)
+        if m:
+            company_slug = raw.get("companySlug") or m.group(1)
+            job_slug = m.group(2)
         else:
-            ext_id = f"{company_slug}-{title}".lower().replace(" ", "-")[:100]
+            job_slug = guid.split("/")[-1] or title.lower().replace(" ", "-")[:100]
 
         # Department / category — use parentCategories first
         parent_cats = raw.get("parentCategories", [])
@@ -144,13 +174,14 @@ class HimalayasFetcher(BaseFetcher):
         posted_at_raw = raw.get("pubDate", "") or raw.get("publishedAt", "")
         posted_at = ""
         if isinstance(posted_at_raw, (int, float)) and posted_at_raw > 1000000000:
-            from datetime import datetime as dt, timezone as tz
-            posted_at = dt.fromtimestamp(posted_at_raw, tz=tz.utc).isoformat()
+            posted_at = datetime.fromtimestamp(posted_at_raw, tz=timezone.utc).isoformat()
         elif isinstance(posted_at_raw, str) and posted_at_raw:
             posted_at = posted_at_raw
 
         return {
-            "external_id": f"himalayas-{ext_id}",
+            "external_id": external_id_for(company_slug, job_slug),
+            # Rows from before F410; adopted only for the same employer.
+            "legacy_external_id": f"himalayas-{job_slug}",
             "company_slug": company_slug,
             # F340 regression fix: pre-fix the Himalayas fetcher
             # omitted ``company_name`` from its return dict. The

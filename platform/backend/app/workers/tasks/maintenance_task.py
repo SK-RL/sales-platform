@@ -4,7 +4,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update, func
+from sqlalchemy import and_, func, or_, select, update
 
 from app.workers.celery_app import celery_app
 from app.workers.tasks._db import SyncSession
@@ -12,7 +12,7 @@ from app.workers.tasks._scoring import compute_relevance_score
 from app.workers.tasks._role_matching import (
     match_role_with_config, classify_geography, load_cluster_config_sync,
 )
-from app.models.company import Company
+from app.models.company import Company, CompanyATSBoard
 from app.models.job import Job, JobDescription
 from app.models.scoring_signal import ScoringSignal
 from app.models.discovery import DiscoveryRun
@@ -25,31 +25,62 @@ from app.models.discovery import DiscoveryRun
 from app.models.scan import ScanLog
 from app.workers.tasks._feedback import get_feedback_adjustment
 from app.utils.job_description import extract_description
+from app.utils.sources import DIRECT_ATS
 
 logger = logging.getLogger(__name__)
 
 # Jobs not seen in this many days are marked expired
 STALE_THRESHOLD_DAYS = 14
 
+# F410: an employer's own board lists every open role, so one that is missing
+# from six healthy reads in a row has closed. Waiting the full 14 days left
+# ~1,400 closed Greenhouse jobs on the platform. Aggregators only show their
+# newest postings, so absence there proves nothing and they keep the 14 days.
+CLOSED_AFTER = timedelta(hours=48)
+BOARD_READ_WITHIN = timedelta(hours=24)
+
+
+def _closed_on_own_board(now: datetime):
+    """Condition: a direct-ATS job its employer's board no longer lists.
+
+    Every active board the employer has on that platform must have been read
+    recently and returned jobs. One failing or empty board means we cannot
+    tell, and the job is left alone.
+    """
+    boards = select(CompanyATSBoard.id).where(
+        CompanyATSBoard.company_id == Job.company_id,
+        CompanyATSBoard.platform == Job.platform,
+        CompanyATSBoard.is_active.is_(True),
+    )
+    healthy = (CompanyATSBoard.last_scanned_at >= now - BOARD_READ_WITHIN) & (CompanyATSBoard.consecutive_zero_scans == 0)
+    return and_(
+        Job.platform.in_(DIRECT_ATS),
+        Job.last_seen_at < now - CLOSED_AFTER,
+        boards.where(healthy).exists(),
+        ~boards.where(func.coalesce(healthy, False).is_(False)).exists(),
+    )
+
 
 @celery_app.task(name="app.workers.tasks.maintenance_task.expire_stale_jobs")
 def expire_stale_jobs():
-    """Mark jobs not seen in the last 14 days as expired."""
+    """Expire jobs not seen for 14 days, or closed on the employer's own board."""
     logger.info("Starting expire_stale_jobs")
     session = SyncSession()
 
     try:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=STALE_THRESHOLD_DAYS)
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=STALE_THRESHOLD_DAYS)
 
         result = session.execute(
             update(Job)
             .where(
                 Job.status.in_(["new", "under_review"]),
-                Job.last_seen_at < cutoff,
+                or_(Job.last_seen_at < cutoff, _closed_on_own_board(now)),
             )
+            .execution_options(synchronize_session=False)
             .values(
                 status="expired",
-                expired_at=datetime.now(timezone.utc),
+                expired_at=now,
             )
         )
         expired_count = result.rowcount

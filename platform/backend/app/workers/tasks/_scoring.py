@@ -29,6 +29,7 @@ SOURCE_TIERS = {
     "gem": 2,
     "zoho": 3,
     "wellfound": 2,
+    "workable_search": 2,  # employers' own Workable postings, found by search
     "linkedin": 2,
     "builtin": 2,
     # Tier 3 -- remote-focused aggregators

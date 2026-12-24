@@ -523,8 +523,16 @@ _INFRA_NEGATIVE_WORD_BOUNDARY = frozenset([
 ])
 
 
+# F410: configuration tools whose names are ordinary words. "Chef" alone
+# tagged cookery jobs as infrastructure.
+_TOOL_WORDS = frozenset(["chef", "puppet"])
+_TECH_WORD_RE = re.compile(r"\b(?:engineer|developer|devops|sre|administrator|admin|automation|ansible|architect)")
+
+
 def _keyword_in_text(keyword: str, text: str) -> bool:
     """Check if a keyword matches in text, using word boundaries for short/ambiguous keywords."""
+    if keyword in _TOOL_WORDS:
+        return bool(re.search(rf"\b{keyword}\b", text) and _TECH_WORD_RE.search(text))
     if keyword in _WORD_BOUNDARY_KEYWORDS:
         return bool(re.search(r'\b' + re.escape(keyword) + r'\b', text))
     return keyword in text
@@ -556,10 +564,42 @@ def _title_has_word_boundary_signal(text: str, signals: frozenset[str]) -> bool:
     return bool(re.search(pattern, text))
 
 
+# F410: guards, financial-regulation and chip-design jobs that share words
+# with security ("security officer", "compliance officer", "SoC"). Taken from
+# a review of live titles. ``_IT_SECURITY_RE`` keeps the real ones, such as
+# "Information Security Officer" and "IT Compliance Officer".
+_NON_IT_SECURITY_RE = re.compile(
+    r"(?<!chief )\bsecurity (?:officer|guard|supervisor|receptionist|driver)|\b(?:physical|facility|facilities|executive|event) (?:protection|security)"
+    r"|\bcompliance officer|\bmlro\b|money laundering|\baml\b|\bmifid|1940 act|funds? compliance|\bethics\b"
+    r"|forensic account|\bgmp\b|\bgxp\b|fraud investigation officer|fraud operations associate"
+    r"|contact center|call center|customer experience|account director|account exec"
+    r"|learning partner|site selection|threat assessment|crisis management"
+    r"|\b(?:verification|validation|physical design|rtl|dft|silicon|firmware) engineer.*\bsoc\b|\bsoc\b.*\b(?:verification|validation|design|architecture|rtl|dft|silicon)\b"
+)
+_IT_SECURITY_RE = re.compile(
+    r"\b(?:information|cyber|network|application|cloud|product|it|data|system|systems) ?-?security|\bcyber|\binfosec|\bciso\b"
+    r"|\bit\b.*\bcompliance|\bsecurity compliance|\bgrc\b|devsecops"
+)
+
+# F410: enterprise-software consulting, finance systems and construction jobs
+# that share "cloud", "systems" or "data center" with infrastructure.
+_NON_INFRA_RE = re.compile(
+    r"\bsap\b(?!.*\bbasis\b)|s/4 ?hana|\bgenesys\b|\bsalesforce\b|\bnetsuite\b|\boracle (?:fusion|scm|hcm|erp|cloud (?:scm|hcm|erp|financials|functional))"
+    r"|supply chain|\b(?:finance|financial|business|hris|tax|aviation|avionics|propulsion|vehicle|spacecraft) systems\b"
+    r"|site selection|finance & strategy|strategic finance|account director|learning partner|microgrid"
+    r"|\bcompliance officer|developer relations"
+)
+# Infrastructure whatever department follows ("DevOps Engineer, Developer
+# Relations"; "Systems Administrator - Supply Chain").
+_CORE_INFRA_RE = re.compile(r"\bdevops engineer|\bsite reliability|\bsre\b|(?<!netsuite )(?<!financial )(?<!sap )\bsystems administrator")
+
+
 def _is_excluded_from_security(norm_title: str) -> bool:
     """Regression finding 91: disqualify known non-security titles
     that happen to match a security keyword (mostly compliance-like).
     """
+    if _NON_IT_SECURITY_RE.search(norm_title) and not _IT_SECURITY_RE.search(norm_title):
+        return True
     return _title_has_signal(norm_title, _SECURITY_NEGATIVE_TITLE_SIGNALS)
 
 
@@ -577,6 +617,7 @@ def _is_excluded_from_infra(norm_title: str) -> bool:
     return (
         _title_has_signal(norm_title, _INFRA_NEGATIVE_TITLE_SIGNALS)
         or _title_has_word_boundary_signal(norm_title, _INFRA_NEGATIVE_WORD_BOUNDARY)
+        or bool(_NON_INFRA_RE.search(norm_title) and not _CORE_INFRA_RE.search(norm_title))
     )
 
 
@@ -1033,6 +1074,106 @@ _COUNTRY_NAME_TO_ISO: dict[str, str] = {
 }
 
 
+# F410: every country. Kept apart from the map above, whose names are also
+# searched as substrings ("oman" is inside "romania").
+_ALL_COUNTRIES: dict[str, str] = {
+    **_COUNTRY_NAME_TO_ISO,
+    **{name: iso for iso, names in {
+        "AF": "afghanistan", "AL": "albania", "DZ": "algeria", "AD": "andorra", "AO": "angola",
+        "AI": "anguilla", "AG": "antigua and barbuda|antigua", "AM": "armenia", "AW": "aruba", "AT": "austria",
+        "AZ": "azerbaijan", "BS": "bahamas", "BH": "bahrain", "BD": "bangladesh", "BB": "barbados",
+        "BY": "belarus", "BE": "belgium", "BZ": "belize", "BJ": "benin", "BM": "bermuda", "BT": "bhutan",
+        "BO": "bolivia", "BA": "bosnia and herzegovina|bosnia", "BW": "botswana", "BN": "brunei",
+        "BG": "bulgaria", "BF": "burkina faso", "BI": "burundi", "KH": "cambodia", "CM": "cameroon",
+        "CV": "cape verde", "KY": "cayman islands", "CF": "central african republic", "TD": "chad",
+        "CN": "china", "KM": "comoros", "CG": "congo", "CD": "democratic republic of the congo",
+        "CR": "costa rica", "CI": "ivory coast|cote d'ivoire|côte d'ivoire", "HR": "croatia", "CU": "cuba",
+        "CW": "curaçao|curacao", "CY": "cyprus", "CZ": "czech republic|czechia", "DK": "denmark",
+        "DJ": "djibouti", "DM": "dominica", "DO": "dominican republic", "EC": "ecuador", "EG": "egypt",
+        "SV": "el salvador", "GQ": "equatorial guinea", "ER": "eritrea", "SZ": "eswatini", "ET": "ethiopia",
+        "FJ": "fiji", "FI": "finland", "GA": "gabon", "GM": "gambia", "GH": "ghana", "GI": "gibraltar",
+        "GR": "greece", "GD": "grenada", "GT": "guatemala", "GG": "guernsey", "GN": "guinea",
+        "GW": "guinea-bissau", "GY": "guyana", "HT": "haiti", "HN": "honduras", "HK": "hong kong",
+        "HU": "hungary", "IS": "iceland", "ID": "indonesia", "IR": "iran", "IQ": "iraq", "IM": "isle of man",
+        "IT": "italy", "JM": "jamaica", "JE": "jersey", "JO": "jordan", "KZ": "kazakhstan", "KE": "kenya",
+        "XK": "kosovo", "KW": "kuwait", "KG": "kyrgyzstan", "LA": "laos", "LV": "latvia", "LB": "lebanon",
+        "LS": "lesotho", "LR": "liberia", "LY": "libya", "LI": "liechtenstein", "LT": "lithuania",
+        "LU": "luxembourg", "MO": "macau|macao", "MG": "madagascar", "MW": "malawi", "MY": "malaysia",
+        "MV": "maldives", "ML": "mali", "MT": "malta", "MR": "mauritania", "MU": "mauritius",
+        "MD": "moldova", "MC": "monaco", "MN": "mongolia", "ME": "montenegro", "MA": "morocco",
+        "MZ": "mozambique", "MM": "myanmar", "NA": "namibia", "NP": "nepal", "NZ": "new zealand",
+        "NI": "nicaragua", "NE": "niger", "MK": "north macedonia|macedonia", "NO": "norway", "OM": "oman",
+        "PK": "pakistan", "PS": "palestine", "PA": "panama", "PG": "papua new guinea", "PY": "paraguay",
+        "PE": "peru", "PR": "puerto rico", "QA": "qatar", "RU": "russia", "RW": "rwanda", "WS": "samoa",
+        "SM": "san marino", "SA": "saudi arabia", "SN": "senegal", "RS": "serbia", "SC": "seychelles",
+        "SL": "sierra leone", "SK": "slovakia", "SI": "slovenia", "SO": "somalia", "SS": "south sudan",
+        "LK": "sri lanka", "SD": "sudan", "SR": "suriname", "SY": "syria", "TW": "taiwan",
+        "TJ": "tajikistan", "TZ": "tanzania", "TH": "thailand", "TL": "timor-leste", "TG": "togo",
+        "TT": "trinidad and tobago", "TN": "tunisia", "TR": "türkiye|turkiye", "TM": "turkmenistan",
+        "UG": "uganda", "UA": "ukraine", "UY": "uruguay", "UZ": "uzbekistan", "VE": "venezuela",
+        "VN": "vietnam|viet nam", "YE": "yemen", "ZM": "zambia", "ZW": "zimbabwe",
+        "NL": "the netherlands", "GB": "england|scotland|wales|great britain", "KR": "republic of korea",
+        "US": "u.s|united states of america",
+    }.items() for name in names.split("|")},
+}
+_COUNTRIES_WITH_AND = tuple(n for n in _ALL_COUNTRIES if " and " in n)
+
+_US_PLACES = frozenset((
+    "alabama alaska arizona arkansas california colorado connecticut delaware florida hawaii idaho illinois "
+    "indiana iowa kansas kentucky louisiana maine maryland massachusetts michigan minnesota mississippi "
+    "missouri montana nebraska nevada ohio oklahoma oregon pennsylvania tennessee texas utah vermont "
+    "virginia washington wisconsin wyoming nyc"
+).split()) | {
+    "new hampshire", "new jersey", "new mexico", "new york", "new york city", "north carolina",
+    "north dakota", "rhode island", "south carolina", "south dakota", "west virginia",
+    "washington d.c", "washington dc", "d.c", "san francisco", "san francisco bay area", "bay area",
+    "los angeles", "chicago", "boston", "seattle", "denver", "dallas", "austin", "atlanta", "houston",
+    "philadelphia", "miami", "west coast", "east coast",
+}
+# "City, ST". Codes that are also a country's in the same position are left
+# out (Berlin, DE / Pune, IN / Bogota, CO / Tel Aviv, IL ...).
+_US_STATE_CODE_RE = re.compile(
+    r"(?:,\s*|\()(AK|AZ|CA|CT|FL|HI|IA|KS|KY|MA|MD|GA|MI|MN|MO|MS|MT|NC|ND|NE|NH|NJ|NM|NV|NY|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VA|VT|WA|WI|WV|WY|DC)\b"
+)
+_REGION_NAMES = frozenset([
+    "apac", "asia pacific", "asia-pacific", "asia", "emea", "europe", "eu", "european union", "eea",
+    "latam", "latin america", "south america", "central america", "americas", "africa", "oceania",
+    "nordics", "scandinavia", "dach", "benelux", "balkans", "cee", "mena", "southeast asia",
+])
+_WORLDWIDE_NAMES = frozenset(["international", "anywhere", "worldwide", "global", "globally", "everywhere", "any location"])
+
+
+def _places(location_raw: str) -> tuple[str, list[str]]:
+    """Read a remote job's location field by its parts (F410).
+
+    "Sweden (Remote)", "Remote - Austin, TX", "Belgium, Peru", "Remote
+    International". Parts are matched whole, never as substrings.
+    """
+    text = _normalize(location_raw)
+    for name in _COUNTRIES_WITH_AND:
+        text = text.replace(name, name.replace(" and ", " + "))
+    parts = []
+    for part in re.split(r"[,/;|()]|\band\b|\bor\b|&|\s[-–—]\s?|(?<=remote)[-–—]", text):
+        part = re.sub(r"\b(?:remote(?:ly)?|only|based|within|home|anywhere in(?: the)?|friendly)\b", " ", part)
+        part = " ".join(part.replace(" + ", " and ").strip(" -–—:.").split())
+        if part:
+            parts.append(part)
+    us = bool(_US_STATE_CODE_RE.search(location_raw)) or any(p in _US_PLACES for p in parts)
+    codes = {_ALL_COUNTRIES[p] for p in parts if p in _ALL_COUNTRIES}
+    if "georgia" in parts:  # the state or the country
+        us_context = us or "US" in codes or (len(parts) > 1 and not codes)
+        codes.add("US" if us_context else "GE")
+    if us:
+        codes.add("US")
+    if codes:
+        return "country_restricted", sorted(codes)
+    if any(p in _WORLDWIDE_NAMES for p in parts):
+        return "worldwide", []
+    if any(p in _REGION_NAMES for p in parts):
+        return "region_restricted", []
+    return "unknown", []
+
+
 def _detect_country_codes(combined: str) -> list[str]:
     """Best-effort ISO alpha-2 country detection for a job's location.
 
@@ -1184,18 +1325,7 @@ def classify_remote_policy(
     # (multi-country remote, e.g. "Australia, Canada, France"). Gated on
     # a remote signal so we never tag a genuinely on-site "Berlin" job.
     if "remote" in combined and loc_lower:
-        segments = [
-            s.strip()
-            for s in re.split(r"[,/;|]|\band\b|&", loc_lower)
-            if s.strip()
-        ]
-        found: list[str] = []
-        for seg in segments:
-            iso = _COUNTRY_NAME_TO_ISO.get(seg)
-            if iso and iso not in found:
-                found.append(iso)
-        if found:
-            return "country_restricted", sorted(found)
+        return _places(location_raw)
 
     return "unknown", []
 

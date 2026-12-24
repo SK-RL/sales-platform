@@ -345,6 +345,7 @@ const PLATFORM_OPTIONS = [
   // on the wire yet users couldn't select them in the UI (e.g. Jobsora
   // jobs were invisible under the Platform filter). Kept in sync with
   // ``PlatformFilter`` in backend/app/schemas/job.py.
+  { value: "workable_search", label: "Workable Search" },
   { value: "workingnomads", label: "Working Nomads" },
   { value: "hackernews", label: "Hacker News (Who's Hiring)" },
   { value: "yc_waas", label: "YC Work at a Startup" },

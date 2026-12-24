@@ -47,11 +47,10 @@ _TTL_BY_SCOPE: dict[str, int] = {
     # task copies a Postgres dump + alembic snapshot into
     # ``BACKUP_ROOT/<ts>/``; concurrent triggers race on the
     # timestamp directory and corrupt manifests under multi-worker
-    # Celery. 10 min TTL covers the worst-case dump on the
-    # documented prod scale (~50 MB pgdump + ~5 MB schema export);
-    # the task's ``finally`` releases the lock on completion either
+    # Celery. F410: 3 hours; a dump is ~13 min at 3.8 GB and may run to
+    # its 90 min timeout. The task's ``finally`` releases the lock on completion either
     # way.
-    "backup": 600,
+    "backup": 10800,
 }
 
 

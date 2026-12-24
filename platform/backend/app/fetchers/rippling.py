@@ -60,6 +60,28 @@ class RipplingFetcher(BaseFetcher):
         logger.info("Rippling %s fetched %d jobs (%d postings)", slug, len(items), len(out))
         return list(out.values())
 
+    def fetch_one(self, slug: str, external_id: str) -> dict | None:
+        """The posting's own record: the list has no description or date (F410)."""
+        uuid_ = external_id.removeprefix("rippling-")
+        try:
+            resp = self._get_client().get(f"{API_URL.format(slug=slug)}/{uuid_}")
+            if resp.status_code != 200:
+                return None
+            raw = resp.json()
+        except (httpx.RequestError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        body = raw.get("description") or ""
+        if isinstance(body, dict):  # {"company": html, "role": html}
+            body = "\n".join(body[k] for k in ("role", "company") if isinstance(body.get(k), str))
+        places = [p for p in raw.get("workLocations") or [] if isinstance(p, str)]
+        # Only what we show: the record also carries the whole application form.
+        return self._normalize({
+            "uuid": raw.get("uuid"), "name": raw.get("name"), "url": raw.get("url"), "department": raw.get("department"),
+            "workLocation": "; ".join(places), "createdOn": raw.get("createdOn"), "description": body,
+        }, slug)
+
     def _normalize(self, raw: dict[str, Any], slug: str) -> dict | None:
         uuid_ = str(raw.get("uuid") or raw.get("id") or "")
         title = (raw.get("name") or raw.get("title") or "").strip()
@@ -83,5 +105,6 @@ class RipplingFetcher(BaseFetcher):
             "location_raw": location_raw,
             "remote_scope": "remote" if remote else "",
             "department": (dept.get("name") if isinstance(dept, dict) else dept) or "",
+            "posted_at": raw.get("createdOn") or "",
             "raw_json": raw,
         }

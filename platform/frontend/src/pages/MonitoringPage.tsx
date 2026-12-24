@@ -142,7 +142,7 @@ function BreakdownTable({
   );
 }
 
-const SCAN_PLATFORMS = ["greenhouse", "lever", "ashby", "workable", "bamboohr", "himalayas", "wellfound", "jobvite", "smartrecruiters", "recruitee", "breezy", "personio", "rippling", "jazzhr", "teamtailor", "pinpoint", "hireology", "dover", "gem", "zoho", "weworkremotely", "remoteok", "remotive"];
+const SCAN_PLATFORMS = ["greenhouse", "lever", "ashby", "workable", "bamboohr", "himalayas", "wellfound", "jobvite", "smartrecruiters", "recruitee", "breezy", "personio", "rippling", "jazzhr", "teamtailor", "pinpoint", "hireology", "dover", "gem", "zoho", "weworkremotely", "remoteok", "remotive", "remotedxb", "workingnomads", "yc_waas", "workable_search"];
 
 export function MonitoringPage() {
   // F222: MonitoringPage is the ADMIN HEALTH page. If the backend itself
@@ -244,6 +244,16 @@ export function MonitoringPage() {
 
   const d = data;
 
+  // The banner used to look at the database only, so it stayed green through
+  // weeks of stalled scans and failed backups.
+  const healthProblem = !d.database.healthy
+    ? "Database connection issue detected"
+    : d.pipeline?.status === "stalled"
+    ? "Job scans have stalled: most sources have not been read in the last 10 hours"
+    : d.pipeline?.backup_stale
+    ? "No successful database backup in the last two days"
+    : null;
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -263,8 +273,12 @@ export function MonitoringPage() {
       </div>
 
       {/* Health status bar */}
-      <div className="flex items-center gap-3 rounded-lg border border-green-200 bg-green-50 px-4 py-3">
-        {d.database.healthy ? (
+      <div
+        className={`flex items-center gap-3 rounded-lg border px-4 py-3 ${
+          healthProblem ? "border-red-200 bg-red-50" : "border-green-200 bg-green-50"
+        }`}
+      >
+        {!healthProblem ? (
           <>
             <CheckCircle2 className="h-5 w-5 text-green-600" />
             <span className="text-sm font-medium text-green-800">All systems operational</span>
@@ -272,10 +286,10 @@ export function MonitoringPage() {
         ) : (
           <>
             <AlertTriangle className="h-5 w-5 text-red-600" />
-            <span className="text-sm font-medium text-red-800">Database connection issue detected</span>
+            <span className="text-sm font-medium text-red-800">{healthProblem}</span>
           </>
         )}
-        <span className="ml-auto text-xs text-green-600">
+        <span className={`ml-auto text-xs ${healthProblem ? "text-red-600" : "text-green-600"}`}>
           Uptime: {formatUptime(d.uptime_seconds)}
         </span>
       </div>

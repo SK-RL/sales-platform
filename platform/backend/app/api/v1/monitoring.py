@@ -11,6 +11,7 @@ from app.database import get_db
 from app.models.job import Job, JobDescription
 from app.models.company import Company, CompanyATSBoard
 from app.models.scan import ScanLog
+from app.services import pipeline_health
 from app.models.discovery import DiscoveryRun
 from app.models.user import User
 from app.models.review import Review
@@ -221,6 +222,8 @@ async def get_system_health(
             "unscored_count": job_count - scored_count,
             "avg_score": round(float(avg_score), 2),
         },
+        # F409: the one signal that says whether fresh data is arriving.
+        "pipeline": await pipeline_health.compute(db),
         "activity_24h": {
             "scans_run": scans_24h,
             "new_jobs_added": new_jobs_24h or 0,

@@ -161,7 +161,8 @@ def test_handler_f88_fallback_filters_active_status():
     # Multiple occurrences possible; just confirm it appears
     # in the handler body at all (the cross-platform soft-match
     # also uses it, so >=1 occurrence after F316).
-    assert body.count('Job.status.in_(("new", "under_review", "accepted"))') >= 2, (
+    assert '_ACTIVE = ("new", "under_review", "accepted")' in src
+    assert body.count("Job.status.in_(_ACTIVE)") >= 2, (
         "F316 regression: F88 fallback no longer filters to "
         "active statuses. Mismatched scope vs the partial UNIQUE "
         "predicate."

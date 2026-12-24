@@ -27,7 +27,7 @@ class TestParse:
         ("https://icmarkets.bamboohr.com/careers/128/apply", "bamboohr", "icmarkets", "128", "bamboo-icmarkets-128"),
         ("https://jobs.smartrecruiters.com/Colliers/744000148671909-property-graduate", "smartrecruiters", "Colliers", "744000148671909", "sr-744000148671909"),
         # F376 — a Himalayas repost resolves to the repost row; the endpoint then finds the employer's form.
-        ("https://himalayas.app/companies/bishop-fox/jobs/penetration-tester", "himalayas", "bishop-fox", "penetration-tester", "himalayas-penetration-tester"),
+        ("https://himalayas.app/companies/bishop-fox/jobs/penetration-tester", "himalayas", "bishop-fox", "penetration-tester", "himalayas-bishop-fox--penetration-tester"),
     ])
     def test_recognised_shapes(self, url, platform, slug, token, ext):
         p = parse_job_url(url)

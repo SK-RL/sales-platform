@@ -526,7 +526,7 @@ export function JobDetailPage() {
                 const aggregatorPlatforms = new Set([
                   "himalayas", "weworkremotely", "remoteok",
                   "remotive", "hackernews", "yc_waas",
-                  "workingnomads", "linkedin",
+                  "workingnomads", "linkedin", "workable_search",
                 ]);
                 const platformLabels: Record<string, string> = {
                   himalayas: "Himalayas",
@@ -537,6 +537,7 @@ export function JobDetailPage() {
                   yc_waas: "Work at a Startup",
                   workingnomads: "Working Nomads",
                   linkedin: "LinkedIn",
+                  workable_search: "Workable",
                 };
                 const platform = job.source_platform || "";
                 const isAggregator = aggregatorPlatforms.has(platform);
@@ -1014,7 +1015,7 @@ export function JobDetailPage() {
                     {new Set([
                       "himalayas", "weworkremotely", "remoteok",
                       "remotive", "hackernews", "yc_waas",
-                      "workingnomads", "linkedin",
+                      "workingnomads", "linkedin", "workable_search",
                     ]).has(job.source_platform || "")
                       ? "Open Posting"
                       : "Open ATS"}
