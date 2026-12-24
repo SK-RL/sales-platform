@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
@@ -12,6 +12,8 @@ from app.config import get_settings
 from app.models.company import Company, CompanyATSBoard
 
 settings = get_settings()
+
+SEED_LOCK_ID = 270411  # any fixed number; only the seed uses it
 
 # Remote-first companies with known ATS boards focused on infra/security/devops roles
 REMOTE_COMPANIES = [
@@ -261,11 +263,28 @@ async def seed_remote():
         skipped = 0
         recovered = 0  # F270: counter for slug-conflict recoveries
 
+        # Every API process seeds at startup. Without a lock two of them
+        # both saw "no board" and both inserted one, leaving duplicates
+        # that crashed every later seed. Held until the commit below.
+        await session.execute(select(func.pg_advisory_xact_lock(SEED_LOCK_ID)))
+
         for entry in REMOTE_COMPANIES:
             name = entry["name"]
             platform = entry["platform"]
             slug = entry["slug"]
             company_slug = slugify(name)
+
+            # A board is one platform + slug, whichever company holds it.
+            # Production has duplicates, so ask "any?", never "exactly one?".
+            result = await session.execute(
+                select(CompanyATSBoard.id).where(
+                    CompanyATSBoard.platform == platform,
+                    CompanyATSBoard.slug == slug,
+                ).limit(1)
+            )
+            if result.first():
+                skipped += 1
+                continue
 
             # F270 — match on EITHER name OR computed slug. Pre-fix,
             # the lookup only matched name; if a scan or earlier seed
@@ -274,9 +293,9 @@ async def seed_remote():
             result = await session.execute(
                 select(Company).where(
                     or_(Company.name == name, Company.slug == company_slug)
-                )
+                ).order_by(Company.created_at).limit(1)
             )
-            company = result.scalar_one_or_none()
+            company = result.scalars().first()
             if not company:
                 # Wrap the INSERT in a savepoint so a residual race
                 # (concurrent scan adding the same slug between our
@@ -302,18 +321,6 @@ async def seed_remote():
                     )
                     company = result.scalar_one()
                     recovered += 1
-
-            # Check if board exists
-            result = await session.execute(
-                select(CompanyATSBoard).where(
-                    CompanyATSBoard.company_id == company.id,
-                    CompanyATSBoard.platform == platform,
-                    CompanyATSBoard.slug == slug,
-                )
-            )
-            if result.scalar_one_or_none():
-                skipped += 1
-                continue
 
             session.add(CompanyATSBoard(
                 id=uuid.uuid4(),
