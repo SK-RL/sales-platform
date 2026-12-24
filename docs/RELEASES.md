@@ -30,6 +30,10 @@ long-form writeups (one `.md` per notable round). This file is the index.
 
 <!-- RELEASES_LOG_START -->
 
+## 2026-12-24 · 4a21239 · sha-4a21239
+Merge pull request #2 from SK-RL/fix/seed-duplicate-boards
+
+
 ## 2026-12-24 · 7ea5b77 · sha-7ea5b77
 Merge pull request #1 from SK-RL/fix/source-reliability
 
